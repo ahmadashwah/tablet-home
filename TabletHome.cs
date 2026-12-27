@@ -21,6 +21,8 @@ using System.Windows.Threading;
 using WF = System.Windows.Forms;
 
 [assembly: TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
+// Raise this for each release; release.ps1 publishes it under the same number.
+[assembly: System.Reflection.AssemblyVersion("1.0.0")]
 
 namespace TabletHome
 {
@@ -254,6 +256,52 @@ namespace TabletHome
             return id;
         }
 
+        [ComImport, Guid("7E9FB0D3-919F-4307-AB2E-9B1860310C93"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        interface IShellItem2 { void BindToHandler(); void GetParent(); void GetDisplayName(); void GetAttributes(); void Compare(); [PreserveSig] int GetPropertyStore(uint flags, ref Guid iid, out IPropertyStore s); }
+        [DllImport("shell32.dll")] static extern int SHCreateItemFromIDList(IntPtr list, ref Guid iid, out IShellItem2 item);
+
+        // The apps in the taskbar's own list of pins, in order: the app id, or else the program that a
+        // shortcut starts. Null when the list looks different from what is expected.
+        public static List<KeyValuePair<string, string>> ReadPins(byte[] b)
+        {
+            var pins = new List<KeyValuePair<string, string>>();
+            int at = 0;
+            while (at + 5 <= b.Length && b[at] == 0) // each entry: 0, its size, and the place of the item
+            {
+                int size = BitConverter.ToInt32(b, at + 1);
+                if (size <= 0 || size > b.Length - at - 5) return null;
+                IntPtr list = Marshal.AllocCoTaskMem(size + 2);
+                IShellItem2 item = null; IPropertyStore s = null;
+                try
+                {
+                    Marshal.Copy(b, at + 5, list, size); Marshal.WriteInt16(list, size, 0);
+                    Guid iid = typeof(IShellItem2).GUID, store = typeof(IPropertyStore).GUID;
+                    if (SHCreateItemFromIDList(list, ref iid, out item) == 0 && item.GetPropertyStore(0, ref store, out s) == 0)
+                    {
+                        string id = TextOf(s, "9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3", 5), exe = TextOf(s, "B9B4B3FC-2B51-4A42-B5D8-324146AFCF25", 2);
+                        if (id != "" || exe != "") pins.Add(new KeyValuePair<string, string>(id, exe));
+                    }
+                }
+                finally
+                {
+                    if (s != null) Marshal.ReleaseComObject(s);
+                    if (item != null) Marshal.ReleaseComObject(item);
+                    Marshal.FreeCoTaskMem(list);
+                }
+                at += 5 + size;
+            }
+            return at < b.Length && b[at] == 0xFF ? pins : null;
+        }
+
+        static string TextOf(IPropertyStore s, string set, int id)
+        {
+            var k = new PROPERTYKEY { set = new Guid(set), id = id }; PROPVARIANT v;
+            if (s.GetValue(ref k, out v) != 0) return "";
+            string text = v.type == 31 ? Marshal.PtrToStringUni(v.text) : "";
+            PropVariantClear(ref v);
+            return text ?? "";
+        }
+
         public static string ClassOf(IntPtr h)
         {
             var s = new StringBuilder(128);
@@ -305,6 +353,7 @@ namespace TabletHome
         readonly string path;
         public Mode Mode = Mode.Auto;
         public List<string> Dock = new List<string>();
+        public List<string> Pins; // apps pinned to the taskbar that the Dock knows about; null before the first look
         public HashSet<string> Hidden = new HashSet<string>();
         public HashSet<string> Shown = new HashSet<string>();
         public readonly List<string> Order = new List<string>(); // pages: app ids and folder keys
@@ -327,6 +376,7 @@ namespace TabletHome
                 string k = line.Substring(0, i), v = line.Substring(i + 1);
                 if (k == "mode") Enum.TryParse(v, true, out Mode);
                 else if (k == "dock") Dock.Add(v);
+                else if (k == "pins") Pins = v.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries).ToList();
                 else if (k == "winkey") WinKey = v != "off";
                 else if (k == "scale") Bigger = v != "off";
                 else if (k == "hide") Hidden.Add(v);
@@ -359,6 +409,7 @@ namespace TabletHome
             if (!WinKey) l.Add("winkey=off");
             if (!Bigger) l.Add("scale=off");
             l.AddRange(Dock.Select(x => "dock=" + x));
+            if (Pins != null) l.Add("pins=" + string.Join("|", Pins));
             l.AddRange(Hidden.Select(x => "hide=" + x));
             l.AddRange(Shown.Select(x => "show=" + x));
             l.AddRange(Order.Select(x => "order=" + x));
@@ -420,6 +471,9 @@ namespace TabletHome
             }
         }
 
+        // Takes an app off the pages and out of the Dock. Search still finds it.
+        public static void Hide(Settings s, string app) { s.Shown.Remove(app); s.Hidden.Add(app); s.Dock.Remove(app); }
+
         // Puts an app or folder in front of another key, or last when "before" is null.
         public static void PutOnPages(Settings s, IEnumerable<string> shown, string key, string before)
         {
@@ -472,6 +526,21 @@ namespace TabletHome
             s.Dock.Insert(i < 0 ? s.Dock.Count : i, app);
             LeaveFolder(s, app);
             return true;
+        }
+
+        // Pinning an app to the taskbar puts it in the Dock, unpinning takes it out. Only changes count,
+        // so the Dock can differ otherwise. A pin that does not fit yet is tried again later.
+        public static bool FollowPins(Settings s, List<string> pins, Func<string, bool> installed)
+        {
+            if (s.Pins == null) { s.Pins = pins.Distinct().ToList(); return true; }
+            bool changed = false;
+            foreach (var p in s.Pins.Except(pins).ToList()) { s.Pins.Remove(p); s.Dock.Remove(p); changed = true; }
+            foreach (var p in pins.Except(s.Pins).ToList())
+            {
+                if (!installed(p) || (!s.Dock.Contains(p) && !PutInDock(s, p, null, installed))) continue;
+                s.Pins.Add(p); changed = true;
+            }
+            return changed;
         }
 
         public static string CleanName(string name)
@@ -687,6 +756,7 @@ namespace TabletHome
             if (Mutex.TryOpenExisting(Program.InstanceName, out m)) { m.Dispose(); return; } // started again, so that one decides
             new TaskbarHider(markerPath).Finish();
             StartHider.Set(false);
+            IconDrop.ShowWhole();
         }
 
         public static void StartGuard()
@@ -1265,6 +1335,12 @@ namespace TabletHome
         int gap = -1, startGap = -1, zoneIndex = -1;
         Zone zone; bool zoneReady;
 
+        // Edit mode: icons move without being held first and have a badge that takes them away.
+        bool editing, onBadge;
+        FrameworkElement topButtons, editBar;
+        static readonly object Badge = new object();
+        readonly Random random = new Random();
+
         // The folder that is open, if any.
         Folder openFolder; Border folderPanel; TextBox folderName; WrapPanel folderTiles; ScrollViewer folderScroll;
 
@@ -1288,7 +1364,7 @@ namespace TabletHome
             TrackRoot();
             SizeChanged += delegate { if (pressed) CancelPress(); Rebuild(); };
             Closing += delegate(object s, System.ComponentModel.CancelEventArgs e) { e.Cancel = !ctl.Exiting; };
-            KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Escape && !ctl.ClosingStart) { switcher.Close(); search.Text = ""; overlay.Visibility = Visibility.Collapsed; } };
+            KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Escape && !ctl.ClosingStart) { switcher.Close(); EndEdit(); search.Text = ""; overlay.Visibility = Visibility.Collapsed; } };
             SourceInitialized += delegate { Native.SetWindowLong(Handle, -20, Native.GetWindowLong(Handle, -20) | 0x80); };
         }
 
@@ -1359,7 +1435,7 @@ namespace TabletHome
             OnTap(windowsSearch, "Search Windows", delegate { string q = search.Text.Trim(); search.Text = ""; root.Focus(); ctl.SearchWindows(q); });
             Action offer = delegate { windowsSearch.Visibility = search.IsKeyboardFocused || search.Text != "" ? Visibility.Visible : Visibility.Collapsed; };
             search.TextChanged += delegate { offer(); };
-            search.GotKeyboardFocus += delegate { offer(); };
+            search.GotKeyboardFocus += delegate { EndEdit(); offer(); };
             search.LostKeyboardFocus += delegate { offer(); if (keyboardShown) { keyboardShown = false; TouchKeyboard.Show(Handle, false); } };
             box.SizeChanged += delegate { moreText.Visibility = box.ActualWidth > 360 ? Visibility.Visible : Visibility.Collapsed; };
             inner.ColumnDefinitions.Add(new ColumnDefinition()); inner.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -1382,7 +1458,7 @@ namespace TabletHome
             language.FontSize = 14; language.FontWeight = FontWeights.SemiBold; language.HorizontalAlignment = HorizontalAlignment.Center; language.VerticalAlignment = VerticalAlignment.Center;
             languageButton.Child = language;
             right.Children.Add(languageButton);
-            trayButton = (Border)RoundButton("\uE70E", "Taskbar icons", ShowTrayIcons);
+            trayButton = (Border)RoundButton("\uE70D", "Taskbar icons", ShowTrayIcons);
             var arrow = trayButton.Child; trayButton.Child = null;
             var both = new Grid(); both.Children.Add(arrow); both.Children.Add(trayDot); trayButton.Child = both;
             trayButton.Visibility = Visibility.Collapsed;
@@ -1393,6 +1469,16 @@ namespace TabletHome
             right.Children.Add(RoundButton("\uE7F4", "Windows desktop", delegate { ctl.ShowDesktop(); }));
             right.Children.Add(RoundButton("\uE7E8", "Power", ShowPowerMenu));
             Grid.SetColumn(right, 2); head.Children.Add(right);
+            topButtons = right;
+            var edit = new DockPanel { Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
+            var done = new Border { Height = 48, CornerRadius = new CornerRadius(24), Background = Brushes.White, Padding = new Thickness(24, 0, 24, 0), Margin = new Thickness(16, 0, 0, 0) };
+            done.Child = new TextBlock { Text = "Done", FontSize = 18, FontWeight = FontWeights.SemiBold, Foreground = Brushes.Black, VerticalAlignment = VerticalAlignment.Center };
+            OnTap(done, "Done", EndEdit);
+            DockPanel.SetDock(done, Dock.Right); edit.Children.Add(done);
+            var hintText = new TextBlock { Text = "Drag to move. Hidden apps stay in Search.", FontSize = 15, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+            edit.Children.Add(new Border { Height = 48, CornerRadius = new CornerRadius(24), Background = Tint(130, 0), Padding = new Thickness(18, 0, 18, 0), HorizontalAlignment = HorizontalAlignment.Right, Child = hintText });
+            Grid.SetColumn(edit, 2); head.Children.Add(edit);
+            editBar = edit;
 
             // Swipeable pages.
             pageArea.Background = Brushes.Transparent; pageArea.ClipToBounds = true;
@@ -1474,7 +1560,7 @@ namespace TabletHome
             root.MouseMove += delegate(object s, MouseEventArgs e) { if (pressed) PointerMoved(e.GetPosition(root)); };
             root.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { if (pressed) Release(e.GetPosition(root)); };
             root.LostMouseCapture += delegate(object s, MouseEventArgs e) { if (pressed && e.OriginalSource == root) CancelPress(); };
-            IsVisibleChanged += delegate { if (pressed) CancelPress(); if (!IsVisible) switcher.Close(); };
+            IsVisibleChanged += delegate { if (pressed) CancelPress(); if (!IsVisible) MovedOn(); };
             pageArea.MouseWheel += delegate(object s, MouseWheelEventArgs e)
             {
                 if (pressed) return;
@@ -1485,7 +1571,8 @@ namespace TabletHome
             hold.Tick += delegate
             {
                 hold.Stop();
-                if (!pressed || dragging || pressedTile == null) return;
+                if (!pressed || dragging) return;
+                if (pressedTile == null) { EndPress(); root.ReleaseMouseCapture(); StartEdit(); return; }
                 lifted = true; pressedTile.Opacity = 1; Grow(pressedTile, 1.12);
             };
             dwell.Tick += delegate { dwell.Stop(); Dwelled(); };
@@ -1501,6 +1588,7 @@ namespace TabletHome
         {
             if (pressed) EndPress();
             var tile = FindTile(e.OriginalSource as DependencyObject);
+            onBadge = IsBadge(e.OriginalSource as DependencyObject);
             root.Focus();
             pressed = true; dragging = lifted = vertical = false;
             pressArea = area;
@@ -1508,7 +1596,8 @@ namespace TabletHome
             startShift = shift.X;
             startScroll = folderScroll != null ? folderScroll.VerticalOffset : 0;
             pressedTile = tile;
-            if (tile != null) { tile.Opacity = 0.6; hold.Start(); }
+            if (tile != null) tile.Opacity = 0.6;
+            if (!editing && (tile != null || (area == pageArea && search.Text == ""))) hold.Start();
             root.CaptureMouse();
         }
 
@@ -1524,6 +1613,7 @@ namespace TabletHome
                 if (Math.Abs(dx) + Math.Abs(dy) > 12 && search.Text == "" && (a == null || ctl.IsInstalled(a.Id))) { PickUp(); Carry(p); }
                 return;
             }
+            if (!dragging && editing && pressedTile != null && Math.Abs(dx) + Math.Abs(dy) > 14 && CanArrange(pressedTile.Tag)) { PickUp(); Carry(p); return; }
             if (!dragging && Math.Abs(dx) + Math.Abs(dy) > 14) { dragging = true; vertical = dy > Math.Abs(dx); hold.Stop(); if (pressedTile != null) pressedTile.Opacity = 1; }
             if (!dragging) return;
             if (pressArea == folderPanel) folderScroll.ScrollToVerticalOffset(startScroll - dy);
@@ -1551,7 +1641,9 @@ namespace TabletHome
                 else if (dx > 70 && page > 0) page--;
                 GoToPage(true);
             }
+            else if (editing && onBadge && tag is AppEntry) TakeAway((AppEntry)tag, area == dock);
             else if (tag is Folder) OpenFolder((Folder)tag);
+            else if (editing) { if (tag == null && area == pageArea) EndEdit(); }
             else if (tag != null && wasLifted) ShowMenu((AppEntry)tag);
             else if (tag != null) { overlay.Visibility = Visibility.Collapsed; Open((AppEntry)tag); }
         }
@@ -1572,6 +1664,65 @@ namespace TabletHome
                 rebuildLater = true; // also puts back everything that moved aside
             }
             if (rebuildLater) { rebuildLater = false; Rebuild(); }
+        }
+
+        void StartEdit() { if (!editing) SetEdit(true); }
+        void EndEdit() { if (editing) SetEdit(false); }
+        void SetEdit(bool on)
+        {
+            editing = on;
+            editBar.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+            topButtons.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+            Rebuild();
+        }
+
+        bool CanArrange(object item) { var a = item as AppEntry; return a == null || ctl.IsInstalled(a.Id); }
+
+        // Asks what a badge should do. From the Dock an app goes back to the pages, from the pages or
+        // a folder it is hidden. Uninstalling is left to Windows.
+        void TakeAway(AppEntry a, bool fromDock)
+        {
+            var folder = openFolder;
+            LeaveFolder();
+            overlay.Children.Clear();
+            var panel = new StackPanel { Width = 320 };
+            panel.Children.Add(new TextBlock { Text = a.Name, FontSize = 20, FontWeight = FontWeights.SemiBold, Margin = new Thickness(20, 18, 20, 12), TextTrimming = TextTrimming.CharacterEllipsis });
+            panel.Children.Add(MenuRow(fromDock ? "Remove from Dock" : "Hide from home screen", delegate
+            {
+                if (fromDock) ctl.Set.Dock.Remove(a.Id); else Layout.Hide(ctl.Set, a.Id);
+                if (folder != null && FolderApps(folder).Count > 0) OpenFolder(folder);
+            }));
+            panel.Children.Add(MenuRow("Uninstall in Windows Settings", delegate { ctl.OpenUninstall(); }));
+            ShowPanel(panel);
+        }
+
+        static bool IsBadge(DependencyObject d)
+        {
+            for (; d is Visual; d = VisualTreeHelper.GetParent(d)) { var f = d as FrameworkElement; if (f != null && f.Tag == Badge) return true; }
+            return false;
+        }
+
+        // The icon of a tile in edit mode: it wiggles, and an app that has a place here gets a badge.
+        FrameworkElement Editable(FrameworkElement icon, AppEntry app, bool inDock)
+        {
+            var g = new Grid { Width = 80, Height = 80, HorizontalAlignment = HorizontalAlignment.Center };
+            g.Children.Add(icon);
+            if (app != null && (!inDock || ctl.Set.Dock.Contains(app.Id)))
+            {
+                var dot = new Border { Width = 28, Height = 28, CornerRadius = new CornerRadius(14), Background = Tint(255, 232), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                dot.Child = new Border { Width = 13, Height = 2.5, Background = Brushes.Black, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                // Larger than it looks, so a finger finds it.
+                var badge = new Border { Width = 48, Height = 48, Margin = new Thickness(-22, -22, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Background = Brushes.Transparent, Tag = Badge, Child = dot };
+                System.Windows.Automation.AutomationProperties.SetName(badge, "Hide or uninstall " + app.Name);
+                g.Children.Add(badge);
+            }
+            if (!SystemParameters.ClientAreaAnimation) return g; // animations are turned off in Windows
+            var turn = new RotateTransform(); g.RenderTransform = turn; g.RenderTransformOrigin = new Point(0.5, 0.5);
+            double way = random.Next(2) == 0 ? 1.6 : -1.6;
+            var wiggle = new DoubleAnimation(-way, way, TimeSpan.FromMilliseconds(130 + random.Next(40))) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever, BeginTime = TimeSpan.FromMilliseconds(random.Next(150)) };
+            Timeline.SetDesiredFrameRate(wiggle, 30);
+            turn.BeginAnimation(RotateTransform.AngleProperty, wiggle);
+            return g;
         }
 
         void PickUp()
@@ -1721,13 +1872,15 @@ namespace TabletHome
             var p = new StackPanel { Width = label ? 132 : 92, Tag = item, Background = Brushes.Transparent };
             System.Windows.Automation.AutomationProperties.SetName(p, NameOf(item));
             var folder = item as Folder;
-            if (folder == null) p.Children.Add(Plate((AppEntry)item, 80));
+            FrameworkElement icon;
+            if (folder == null) icon = Plate((AppEntry)item, 80);
             else
             {
                 var mini = new WrapPanel { Width = 66, Height = 66, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
                 foreach (var a in FolderApps(folder).Take(9)) { var m = Plate(a, 18); m.Margin = new Thickness(2); mini.Children.Add(m); }
-                p.Children.Add(new Border { Width = 80, Height = 80, CornerRadius = new CornerRadius(20), Background = Tint(110, 255), HorizontalAlignment = HorizontalAlignment.Center, Child = mini });
+                icon = new Border { Width = 80, Height = 80, CornerRadius = new CornerRadius(20), Background = Tint(110, 255), HorizontalAlignment = HorizontalAlignment.Center, Child = mini };
             }
+            p.Children.Add(editing && CanArrange(item) ? Editable(icon, item as AppEntry, !label) : icon);
             if (label) p.Children.Add(new TextBlock
             {
                 Text = NameOf(item), FontSize = 14, TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(4, 8, 4, 0)
@@ -1823,15 +1976,17 @@ namespace TabletHome
         void ShowTrayIcons()
         {
             var s = ctl.Taskbar;
-            if (s.Icons.Count == 0) { if (s.Hidden != null) ctl.PressTaskbar(s.Hidden); return; }
+            if (s.Icons.Count == 0) { if (s.Hidden != null) ShowHiddenIcons(); return; }
             LeaveFolder();
             overlay.Children.Clear();
             var panel = new StackPanel { Width = 420 };
             panel.Children.Add(new TextBlock { Text = "Taskbar icons", FontSize = 20, FontWeight = FontWeights.SemiBold, Margin = new Thickness(20, 18, 20, 12) });
             foreach (var i in s.Icons.Take(6)) { var e = i.Value; panel.Children.Add(MenuRow(i.Key == "" ? "Icon" : i.Key, delegate { ctl.PressTaskbar(e); })); }
-            if (s.Hidden != null) panel.Children.Add(MenuRow("Hidden icons", delegate { ctl.PressTaskbar(s.Hidden); }));
+            if (s.Hidden != null) panel.Children.Add(MenuRow("Hidden icons", ShowHiddenIcons));
             ShowPanel(panel);
         }
+
+        void ShowHiddenIcons() { ctl.ShowHiddenIcons(trayButton.PointToScreen(new Point(trayButton.ActualWidth / 2, trayButton.ActualHeight + 8))); }
 
         void Put(FrameworkElement t, int slot, bool animate)
         {
@@ -1880,6 +2035,7 @@ namespace TabletHome
         void FillFolder()
         {
             folderTiles.Children.Clear();
+            folderTiles.Margin = new Thickness(0, editing ? 14 : 0, 0, 0); // room for the badges
             foreach (var a in FolderApps(openFolder)) { var t = Tile(a, true); t.Height = 138; folderTiles.Children.Add(t); }
             if (folderTiles.Children.Count == 0) overlay.Visibility = Visibility.Collapsed;
         }
@@ -1911,7 +2067,7 @@ namespace TabletHome
             if (!ctl.IsInstalled(a.Id)) { ShowPanel(panel); return; }
             if (ctl.Set.Dock.Contains(a.Id)) panel.Children.Add(MenuRow("Remove from Dock", delegate { ctl.Set.Dock.Remove(a.Id); }));
             else if (Layout.DockHasRoom(ctl.Set, ctl.IsInstalled)) panel.Children.Add(MenuRow("Add to Dock", delegate { Layout.PutInDock(ctl.Set, a.Id, null, ctl.IsInstalled); }));
-            if (ctl.OnHome(a)) panel.Children.Add(MenuRow("Hide from home screen", delegate { ctl.Set.Shown.Remove(a.Id); ctl.Set.Hidden.Add(a.Id); ctl.Set.Dock.Remove(a.Id); }));
+            if (ctl.OnHome(a)) panel.Children.Add(MenuRow("Hide from home screen", delegate { Layout.Hide(ctl.Set, a.Id); }));
             else panel.Children.Add(MenuRow("Show on home screen", delegate { ctl.Set.Hidden.Remove(a.Id); ctl.Set.Shown.Add(a.Id); }));
             ShowPanel(panel);
         }
@@ -1970,7 +2126,7 @@ namespace TabletHome
         public void Present()
         {
             Tick();
-            switcher.Close();
+            MovedOn();
             overlay.Visibility = Visibility.Collapsed;
             if (search.Text != "") search.Text = "";
             ComeForward();
@@ -1990,10 +2146,12 @@ namespace TabletHome
         }
 
         public bool SwitcherOpen { get { return switcher.IsOpen; } }
-        public void CloseSwitcher() { switcher.Close(); }
+        public bool Editing { get { return editing; } }
+        public void MovedOn() { switcher.Close(); EndEdit(); }
         public void OpenSwitcher()
         {
             if (pressed) CancelPress();
+            EndEdit();
             overlay.Visibility = Visibility.Collapsed;
             if (search.Text != "") search.Text = "";
             root.Focus();
@@ -2344,6 +2502,207 @@ namespace TabletHome
         }
     }
 
+    // Lets Windows' panel of hidden taskbar icons roll down from the button that was tapped. Windows
+    // opens it at the taskbar, so it gets an empty shape until it is in place.
+    class IconDrop
+    {
+        public const string ClassName = "TopLevelWindowForOverflowXamlIsland";
+        const double WaitMs = 90, RollMs = 240; // Windows slides the icons up inside the panel; this outlasts it
+        readonly DispatcherTimer t = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(8) };
+        readonly System.Diagnostics.Stopwatch asked = new System.Diagnostics.Stopwatch(), roll = new System.Diagnostics.Stopwatch();
+        Point below; bool closing; // the panel in view is an earlier one on its way out
+
+        public IconDrop() { t.Tick += delegate { Step(); }; }
+
+        static IntPtr Panel { get { return Native.FindWindow(ClassName, null); } }
+        public static void ShowWhole() { IntPtr h = Panel; if (h != IntPtr.Zero) Native.SetWindowRgn(h, IntPtr.Zero, true); }
+
+        public void Expect(Point p)
+        {
+            below = p; roll.Reset(); asked.Restart();
+            IntPtr h = Panel;
+            closing = h != IntPtr.Zero && Native.IsWindowVisible(h);
+            if (!closing) Clip(h);
+            t.Start();
+        }
+
+        static void Clip(IntPtr h) { if (h != IntPtr.Zero) Native.SetWindowRgn(h, Native.CreateRectRgn(0, 0, 0, 0), true); }
+
+        // Always leaves the panel whole, because it also opens from the normal taskbar.
+        public void Stop() { if (t.IsEnabled) { t.Stop(); ShowWhole(); } }
+
+        void Step()
+        {
+            IntPtr h = Panel; Native.RECT r;
+            if (asked.ElapsedMilliseconds > 3000) { Stop(); return; }
+            if (h == IntPtr.Zero || !Native.IsWindowVisible(h))
+            {
+                if (closing || roll.IsRunning) { closing = false; roll.Reset(); Clip(h); } // gone; the new one may still come
+                return;
+            }
+            if (closing || !Native.GetWindowRect(h, out r)) return;
+            roll.Start();
+            if (roll.ElapsedMilliseconds < WaitMs) return;
+            double left = Math.Max(0, 1 - (roll.ElapsedMilliseconds - WaitMs) / RollMs);
+            int width = r.right - r.left, height = r.bottom - r.top, above = (int)(height * left * left);
+            var s = WF.Screen.FromPoint(new System.Drawing.Point((int)below.X, (int)below.Y)).Bounds;
+            // What is still above the line below the button is cut off.
+            Native.SetWindowRgn(h, Native.CreateRectRgn(0, above, width, height), true);
+            Native.SetWindowPos(h, IntPtr.Zero, LeftBelow((int)below.X, width, s.Left, s.Right), (int)below.Y - above, 0, 0, 0x15); // no resize, reorder or activation
+            if (above == 0) Stop();
+        }
+
+        // Centered on x, but inside the screen.
+        public static int LeftBelow(int x, int width, int left, int right) { return Math.Max(left + 8, Math.Min(right - 8 - width, x - width / 2)); }
+    }
+
+    class Release { public Version Number; public string Url, Hash; }
+
+    // Finds the newest release on GitHub and puts it in the place of this program.
+    static class Updater
+    {
+        const string Repo = "ahmadashwah/tablet-home", Latest = "https://api.github.com/repos/" + Repo + "/releases/latest";
+        public const string Files = "https://github.com/" + Repo + "/releases/download/";
+
+        class Web : System.Net.WebClient
+        {
+            protected override System.Net.WebRequest GetWebRequest(Uri a)
+            {
+                var r = (System.Net.HttpWebRequest)base.GetWebRequest(a);
+                r.UserAgent = "TabletHome"; r.Timeout = r.ReadWriteTimeout = 20000; // GitHub wants a name
+                return r;
+            }
+        }
+
+        static Version Short(Version v) { return new Version(v.Major, v.Minor, Math.Max(0, v.Build)); }
+        public static Version Current { get { return Short(System.Reflection.Assembly.GetExecutingAssembly().GetName().Version); } }
+
+        // What GitHub says about a release, or null when it has no program to install.
+        public static Release Parse(string json)
+        {
+            var o = new System.Web.Script.Serialization.JavaScriptSerializer { MaxJsonLength = 10000000 }.DeserializeObject(json) as Dictionary<string, object>;
+            object tag, assets, name, url, hash; Version v;
+            if (o == null || !o.TryGetValue("tag_name", out tag) || !Version.TryParse(((tag as string) ?? "").TrimStart('v'), out v) || !o.TryGetValue("assets", out assets) || !(assets is object[])) return null;
+            foreach (var a in ((object[])assets).OfType<Dictionary<string, object>>())
+            {
+                if (!a.TryGetValue("name", out name) || (name as string) != "TabletHome.exe") continue;
+                if (!a.TryGetValue("browser_download_url", out url) || !a.TryGetValue("digest", out hash)) return null;
+                string at = (url as string) ?? "", sum = (hash as string) ?? "";
+                if (!at.StartsWith(Files, StringComparison.OrdinalIgnoreCase) || !Regex.IsMatch(sum, "^sha256:[0-9a-fA-F]{64}$")) return null;
+                return new Release { Number = Short(v), Url = at, Hash = sum.Substring(7) };
+            }
+            return null;
+        }
+
+        // Null when nothing has been released yet. Both of these wait for the internet.
+        public static Release Find()
+        {
+            System.Net.ServicePointManager.SecurityProtocol |= System.Net.SecurityProtocolType.Tls12;
+            try { using (var web = new Web()) return Parse(web.DownloadString(Latest)); }
+            catch (System.Net.WebException e)
+            {
+                var r = e.Response as System.Net.HttpWebResponse;
+                if (r != null && r.StatusCode == System.Net.HttpStatusCode.NotFound) return null;
+                throw;
+            }
+        }
+
+        // Windows lets a running program be renamed, though not replaced. The old one stays as a spare.
+        public static void Install(Release r, string exe)
+        {
+            string dir = System.IO.Path.GetDirectoryName(exe), fresh = System.IO.Path.Combine(dir, "TabletHome.new.exe"), old = System.IO.Path.Combine(dir, "TabletHome.old.exe");
+            try
+            {
+                using (var web = new Web()) web.DownloadFile(r.Url, fresh);
+                using (var f = File.OpenRead(fresh)) using (var sha = System.Security.Cryptography.SHA256.Create())
+                    if (!BitConverter.ToString(sha.ComputeHash(f)).Replace("-", "").Equals(r.Hash, StringComparison.OrdinalIgnoreCase)) throw new InvalidDataException("The download was damaged.");
+                var n = System.Reflection.AssemblyName.GetAssemblyName(fresh);
+                if (n.Name != "TabletHome" || Short(n.Version) != r.Number) throw new InvalidDataException("The release holds a different version than it says.");
+                File.Delete(old);
+                File.Move(exe, old);
+                try { File.Move(fresh, exe); } catch { File.Move(old, exe); throw; }
+            }
+            catch { try { File.Delete(fresh); } catch { } throw; }
+        }
+    }
+
+    // A small window that goes through an update, in tablet and in desktop mode.
+    class UpdateWindow : Window
+    {
+        readonly TextBlock text = new TextBlock { FontSize = 17, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 10, 0, 22) };
+        readonly StackPanel buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
+        readonly Controller ctl; bool installing;
+
+        public UpdateWindow(Controller c)
+        {
+            ctl = c;
+            Title = "Tablet Home update"; Width = 440; SizeToContent = SizeToContent.Height; WindowStartupLocation = WindowStartupLocation.CenterScreen;
+            WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; AllowsTransparency = true; Background = Brushes.Transparent; Topmost = true; ShowInTaskbar = false;
+            FontFamily = new FontFamily("Segoe UI Variable Display, Segoe UI"); Foreground = Brushes.White;
+            var p = new StackPanel { Margin = new Thickness(26, 22, 26, 22) };
+            p.Children.Add(new TextBlock { Text = "Tablet Home update", FontSize = 22, FontWeight = FontWeights.SemiBold });
+            p.Children.Add(text); p.Children.Add(buttons);
+            Content = new Border { Child = p, CornerRadius = new CornerRadius(22), Background = new SolidColorBrush(Color.FromRgb(44, 46, 54)) };
+            KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Escape && !installing) Close(); };
+            Closing += delegate(object s, System.ComponentModel.CancelEventArgs e) { e.Cancel = installing && !ctl.Exiting; };
+            Check();
+        }
+
+        void Say(string what, params UIElement[] choices)
+        {
+            text.Text = what; buttons.Children.Clear();
+            foreach (var b in choices) buttons.Children.Add(b);
+        }
+
+        UIElement Choice(string name, bool main, Action act)
+        {
+            var b = new Border { MinWidth = 110, Height = 48, CornerRadius = new CornerRadius(24), Padding = new Thickness(22, 0, 22, 0), Margin = new Thickness(10, 0, 0, 0), Background = main ? Brushes.White : new SolidColorBrush(Color.FromRgb(74, 77, 88)) };
+            b.Child = new TextBlock { Text = name, FontSize = 17, FontWeight = FontWeights.SemiBold, Foreground = main ? Brushes.Black : Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            System.Windows.Automation.AutomationProperties.SetName(b, name);
+            b.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; act(); };
+            return b;
+        }
+
+        // Runs "work" away from the screen, then "done" with what went wrong, if anything.
+        void Later(Action work, Action<Exception> done)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                Exception wrong = null;
+                try { work(); } catch (Exception e) { wrong = e; }
+                Dispatcher.BeginInvoke(new Action(delegate { done(wrong); }));
+            });
+        }
+
+        void Check()
+        {
+            Say("Asking GitHub for the newest version\u2026", Choice("Cancel", false, Close));
+            Release r = null;
+            Later(delegate { r = Updater.Find(); }, delegate(Exception wrong)
+            {
+                string mine = "You have version " + Updater.Current + ".";
+                if (wrong != null) Say("Could not reach GitHub. Check the internet connection and try again.\n\n" + wrong.Message, Choice("Close", false, Close), Choice("Try again", true, Check));
+                else if (r == null) Say("There is no release to install yet. " + mine, Choice("Close", false, Close));
+                else if (r.Number <= Updater.Current) Say("Tablet Home is up to date. " + mine, Choice("Close", false, Close));
+                else Say("Version " + r.Number + " is available. " + mine + "\n\nTablet Home restarts after the update. Your layout and settings stay.", Choice("Not now", false, Close), Choice("Update", true, delegate { Install(r); }));
+            });
+        }
+
+        void Install(Release r)
+        {
+            installing = true;
+            Say("Installing version " + r.Number + "\u2026");
+            string exe = System.Reflection.Assembly.GetExecutingAssembly().Location;
+            Later(delegate { Updater.Install(r, exe); }, delegate(Exception wrong)
+            {
+                if (wrong != null) { installing = false; Say("The update was not installed; this version keeps working.\n\n" + wrong.Message, Choice("Close", false, Close), Choice("Try again", true, delegate { Install(r); })); return; }
+                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, "/after " + System.Diagnostics.Process.GetCurrentProcess().Id) { UseShellExecute = false }); }
+                catch (Exception e) { installing = false; Say("The update is installed. Start Tablet Home again to use it.\n\n" + e.Message, Choice("Close", false, Close)); return; }
+                ctl.Exit();
+            });
+        }
+    }
+
     class Controller
     {
         // Admin tools stay off the home screen by default. Search still finds them.
@@ -2364,6 +2723,7 @@ namespace TabletHome
         IntPtr shownStart; // the normal Start menu, opened with Ctrl+Esc
         IntPtr lastApp; // the app used most recently, to return to
         readonly PanelToTop panelToTop = new PanelToTop();
+        readonly IconDrop iconDrop = new IconDrop();
         readonly SingleTap tap;
         readonly DisplayScale scale;
         readonly Maximizer max = new Maximizer();
@@ -2443,7 +2803,34 @@ namespace TabletHome
             bool now = IsDetached();
             if (now != lastSlate) { if (++slateStable >= 2) { lastSlate = now; slateStable = 0; Apply(); } }
             else slateStable = 0;
-            if (active) { if (home.IsVisible) home.Tick(); max.Consider(Native.GetForegroundWindow()); taskbarHider.Check(); HideStart(); UpdateButton(); }
+            if (active) { if (home.IsVisible) home.Tick(); max.Consider(Native.GetForegroundWindow()); taskbarHider.Check(); HideStart(); UpdateButton(); FollowPins(); }
+        }
+
+        public static Func<byte[]> PinSource = delegate { return Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband", "Favorites", null) as byte[]; };
+        byte[] pinData; List<KeyValuePair<string, string>> pins;
+        void FollowPins()
+        {
+            if (Apps.Count == 0) return;
+            var data = PinSource();
+            if (data == null) return;
+            if (pinData == null || !data.SequenceEqual(pinData))
+            {
+                bool first = pinData == null;
+                pinData = data;
+                try { pins = Native.ReadPins(data); } catch { pins = null; }
+                if (!first) LoadApps(); // it may have been installed just now
+            }
+            if (pins == null) return;
+            var ids = new List<string>();
+            foreach (var p in pins)
+            {
+                var a = Apps.FirstOrDefault(x => IsSameApp(x.Id, p.Key, p.Value));
+                string id = a != null ? a.Id : p.Key != "" ? p.Key : p.Value;
+                if (!ids.Contains(id)) ids.Add(id);
+            }
+            if (!Layout.FollowPins(Set, ids, IsInstalled)) return;
+            Set.Save();
+            home.Rebuild();
         }
 
         void Apply()
@@ -2473,7 +2860,7 @@ namespace TabletHome
             }
             else
             {
-                home.Hide(); button.Hide(); corner.Hide(); panelToTop.Stop();
+                home.Hide(); button.Hide(); corner.Hide(); panelToTop.Stop(); iconDrop.Stop();
                 max.Leave();
                 scale.Request(false);
                 taskbarHider.Request(false); startHider.Request(false);
@@ -2518,7 +2905,7 @@ namespace TabletHome
             IntPtr front = Native.GetForegroundWindow();
             bool overHome = home.IsVisible && front == home.Handle;
             bool show = active && !overHome;
-            if (takeOver == null && Maximizer.IsAppWindow(front)) home.CloseSwitcher(); // moved on to an app
+            if (takeOver == null && Maximizer.IsAppWindow(front)) home.MovedOn();
             corner.Update(active, overHome);
             if (panelOverHome)
             {
@@ -2766,6 +3153,15 @@ namespace TabletHome
         public void Close(string id) { foreach (var h in WindowsOf(id)) CloseWindow(h); }
         public void CloseWindow(IntPtr h) { Native.PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); taskbarReader.Soon(); }
 
+        // Windows opens its panel of hidden icons at the taskbar, each time anew. From the home screen
+        // it belongs below the button that was tapped.
+        public void ShowHiddenIcons(Point below)
+        {
+            if (Taskbar.Hidden == null) return;
+            iconDrop.Expect(below);
+            PressTaskbar(Taskbar.Hidden);
+        }
+
         public void PressTaskbar(System.Windows.Automation.AutomationElement e)
         {
             panelOverHome = home.IsVisible && Native.GetForegroundWindow() == home.Handle;
@@ -2795,12 +3191,24 @@ namespace TabletHome
             Run("shell:AppsFolder\\" + a.Id);
         }
 
+        // Windows' list of installed apps, where they can be uninstalled.
+        DateTime uninstalling; // when it was last opened
+        public void OpenUninstall()
+        {
+            uninstalling = DateTime.UtcNow;
+            try { System.Diagnostics.Process.Start("ms-settings:appsfeatures"); } catch { }
+        }
+
         static void Run(string target)
         {
             try { System.Diagnostics.Process.Start("explorer.exe", "\"" + target + "\""); } catch { }
         }
 
-        public void GoHome() { taskbarReader.Soon(); NoteApp(Native.GetForegroundWindow()); home.Present(); UpdateButton(); }
+        public void GoHome()
+        {
+            taskbarReader.Soon(); NoteApp(Native.GetForegroundWindow()); home.Present(); UpdateButton();
+            if ((DateTime.UtcNow - uninstalling).TotalMinutes < 30) LoadApps(); // an app may be gone by now
+        }
 
         // Store apps can still be hidden when they come forward, so this is also asked later on.
         void NoteApp(IntPtr h) { if (Maximizer.IsAppWindow(h)) lastApp = h; }
@@ -2808,7 +3216,7 @@ namespace TabletHome
         // The Win key opens the home screen, and goes back to the last app when it is open already.
         void HomeOrBack()
         {
-            if (!home.IsVisible || Native.GetForegroundWindow() != home.Handle || home.SwitcherOpen) { GoHome(); return; }
+            if (!home.IsVisible || Native.GetForegroundWindow() != home.Handle || home.SwitcherOpen || home.Editing) { GoHome(); return; }
             IntPtr to = IsOpen(lastApp) ? lastApp : IntPtr.Zero;
             if (to == IntPtr.Zero) Native.EnumWindows(delegate(IntPtr h, IntPtr l) { if (!IsOpen(h)) return true; to = h; return false; }, IntPtr.Zero); // front to back
             if (to != IntPtr.Zero) { Native.BringForward(to); return; }
@@ -2916,7 +3324,7 @@ namespace TabletHome
         // Windows' own panels, opened with their Win shortcuts. The matching links and shell
         // commands open the wrong window or an error on this version of Windows.
         public const byte KeyQuickSettings = 0x41, KeyNotifications = 0x4E, KeySearch = 0x53, KeyWidgets = 0x57, KeyLanguage = 0x20;
-        static readonly HashSet<string> WindowsPanels = new HashSet<string> { "ControlCenterWindow", "Windows.UI.Core.CoreWindow", "WindowsDashboard", "XamlExplorerHostIslandWindow", "TopLevelWindowForOverflowXamlIsland", "Shell_TrayWnd" };
+        static readonly HashSet<string> WindowsPanels = new HashSet<string> { "ControlCenterWindow", "Windows.UI.Core.CoreWindow", "WindowsDashboard", "XamlExplorerHostIslandWindow", IconDrop.ClassName, "Shell_TrayWnd" };
         bool panelOverHome; // a panel was opened from the home screen, which is still behind it
 
         public void Shortcut(byte key)
@@ -2967,10 +3375,20 @@ namespace TabletHome
             big.Click += delegate { Set.Bigger = big.Checked = !Set.Bigger; Set.Save(); if (active) { scale.Request(Set.Bigger); FitWindows(); } };
             m.Items.Add(big);
             m.Items.Add("Sort home screen A to Z", null, delegate { Set.Order.Clear(); Set.Save(); home.Rebuild(); });
+            m.Items.Add("Check for updates", null, delegate { ShowUpdate(); });
             m.Items.Add("Exit", null, delegate { Exit(); });
             tray.ContextMenuStrip = m;
             tray.Icon = System.Drawing.Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location);
             tray.Visible = true;
+        }
+
+        UpdateWindow update;
+        void ShowUpdate()
+        {
+            if (update != null) { update.Activate(); return; }
+            update = new UpdateWindow(this);
+            update.Closed += delegate { update = null; };
+            update.Show(); update.Activate();
         }
 
         void AddMode(WF.ContextMenuStrip m, string text, Mode mode)
@@ -3001,6 +3419,7 @@ namespace TabletHome
             scale.Finish();
             taskbarHider.Finish();
             startHider.Finish();
+            iconDrop.Stop();
             Exiting = true;
             winKey.Set(false);
             foreach (var h in hooks) Native.UnhookWinEvent(h);
@@ -3020,6 +3439,12 @@ namespace TabletHome
         {
             if (args.Length == 2 && args[0] == "/guard")
                 TaskbarHider.Guard(args[1], System.IO.Path.Combine(System.IO.Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location), TaskbarMarker));
+            else if (args.Length == 2 && args[0] == "/after")
+            {
+                // Started by an update: the old version puts everything back first.
+                try { using (var p = System.Diagnostics.Process.GetProcessById(int.Parse(args[1]))) p.WaitForExit(20000); } catch { } // gone already
+                Run(new string[0]);
+            }
             else Run(args);
         }
 

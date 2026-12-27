@@ -6,8 +6,13 @@ Built for and tested on a Surface Pro 7.
 ## What it does
 
 - Full-screen home with large app icons, pages, folders, search and a Dock
+- Hold the wallpaper to edit the home screen: drag apps to move them, tap a badge to hide
+  one, take it out of the Dock or open Windows' list to uninstall it, and tap **Done**.
+  Search still finds hidden apps
 - Opens apps with one tap and maximizes them
 - The Dock also shows the apps that are open; hold one to pick a window or close it
+- Pinning an app to the taskbar adds it to the Dock, and unpinning it takes it out. The
+  Dock holds up to 8 apps; changes in the Dock do not change the taskbar
 - Weather, keyboard language, taskbar icons, Quick Settings and notifications are
   one tap away
 - Follows the keyboard: detach it for tablet mode, attach it for desktop mode
@@ -24,6 +29,9 @@ Built for and tested on a Surface Pro 7.
   bar looks for the same words in files, settings and the web
 - Raises the display scale to 225% in tablet mode and sets it to 200% in desktop
   mode, on built-in screens that offer both (can be turned off from the tray icon)
+- **Check for updates** in the tray icon's menu installs the newest release from this
+  GitHub page and restarts the app. Settings stay; the previous version is kept as
+  `TabletHome.old.exe`
 
 Ctrl+Esc still opens the original Start menu.
 
@@ -44,9 +52,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\test.ps1
 
 The app keeps its settings and cached icons next to `TabletHome.exe`.
 
+## Release a new version
+
+Raise `AssemblyVersion` at the top of `TabletHome.cs`, push to `main`, then run
+`release.ps1`. It needs the GitHub command line program (`gh`), signed in. Other
+devices then get that version with **Check for updates**.
+
 ## Files
 
 - `TabletHome.cs`: all the source code
 - `app.manifest`: lets the app stay sharp when the display scale changes
 - `tests.cs`: automated checks
+- `release.ps1`: publishes a release
 - `plans/`: the development plan and its progress

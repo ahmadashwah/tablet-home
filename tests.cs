@@ -129,6 +129,40 @@ namespace TabletHome
             hw.Done(); True("hold: only once for each touch", !hw.Held(1165 + 600));
             hw.Feed(0, 0, 0, 1800); True("hold: not after letting go", !hw.Down && !hw.Held(1800));
 
+            var hs = SaveAndLoad(x => { x.Dock.Add("a"); x.Shown.Add("a"); x.Shown.Add("b"); Layout.Hide(x, "a"); Layout.Hide(x, "a"); });
+            True("a hidden app leaves the pages and the Dock, others stay", hs.Hidden.Contains("a") && !hs.Shown.Contains("a") && !hs.Dock.Contains("a") && hs.Shown.Contains("b"));
+
+            var ps = Fresh(); ps.Dock.Add("a"); ps.Dock.Add("own");
+            Layout.FollowPins(ps, new List<string> { "a", "old" }, x => true);
+            Same("pins from before are not added", ps.Dock, "a", "own");
+            True("nothing to do while the pins stay the same", !Layout.FollowPins(ps, new List<string> { "old", "a" }, x => true));
+            Layout.FollowPins(ps, new List<string> { "a", "old", "new" }, x => true);
+            Same("a new pin goes to the end of the Dock", ps.Dock, "a", "own", "new");
+            ps.Dock.Remove("new"); Layout.FollowPins(ps, new List<string> { "a", "old", "new" }, x => true);
+            Same("taken out of the Dock it stays out", ps.Dock, "a", "own");
+            Layout.FollowPins(ps, new List<string> { "old", "new" }, x => true);
+            Same("an unpinned app leaves the Dock, others stay", ps.Dock, "own");
+            True("a pin waits until its app is known", !Layout.FollowPins(ps, new List<string> { "old", "new", "late" }, x => x != "late") && Layout.FollowPins(ps, new List<string> { "old", "new", "late" }, x => true) && ps.Dock.Contains("late"));
+            for (int i = 0; ps.Dock.Count < Layout.DockLimit; i++) ps.Dock.Add("x" + i);
+            var more = new List<string> { "old", "new", "late", "full" };
+            True("a pin waits while the Dock is full", !Layout.FollowPins(ps, more, x => true) && ps.Dock.Remove("own") && Layout.FollowPins(ps, more, x => true) && ps.Dock.Contains("full"));
+            Same("pins survive a restart", SaveAndLoad(x => x.Pins = new List<string> { "a!b", @"C:\c d.exe" }).Pins, "a!b", @"C:\c d.exe");
+            True("no look at the pins yet is remembered as such, and no pins as none", SaveAndLoad(x => { }).Pins == null && SaveAndLoad(x => x.Pins = new List<string>()).Pins.Count == 0);
+            True("a damaged list of pins is not used", Native.ReadPins(new byte[] { 0, 9, 9, 9, 9 }) == null && Native.ReadPins(new byte[] { 7 }) == null && Native.ReadPins(new byte[0]) == null && Native.ReadPins(new byte[] { 0xFF }).Count == 0);
+            var real = Controller.PinSource();
+            if (real != null) { var list = Native.ReadPins(real); Console.WriteLine("      pinned here: " + (list == null ? "not readable" : string.Join(", ", list.Select(x => x.Key == "" ? x.Value : x.Key)))); }
+
+            True("the hidden icons open below the button and stay on the screen", IconDrop.LeftBelow(1000, 400, 0, 2736) == 800 && IconDrop.LeftBelow(2700, 400, 0, 2736) == 2328 && IconDrop.LeftBelow(10, 400, 0, 2736) == 8);
+
+            Func<string, string, string, string> json = (tag, url, sum) => "{\"tag_name\":\"" + tag + "\",\"assets\":[{\"name\":\"notes.txt\"},{\"name\":\"TabletHome.exe\",\"browser_download_url\":\"" + url + "\",\"digest\":\"" + sum + "\"}]}";
+            string sha = "sha256:" + new string('a', 64), file = Updater.Files + "v1.2/TabletHome.exe";
+            var rel = Updater.Parse(json("v1.2", file, sha));
+            True("update: a release is read", rel != null && rel.Number == new Version(1, 2, 0) && rel.Url == file && rel.Hash == new string('a', 64));
+            True("update: a file from elsewhere is refused", Updater.Parse(json("v1.2", "https://example.com/TabletHome.exe", sha)) == null);
+            True("update: one without a checksum is refused", Updater.Parse(json("v1.2", file, "")) == null);
+            True("update: no program or no version number, no update", Updater.Parse("{\"tag_name\":\"v2.0\",\"assets\":[]}") == null && Updater.Parse(json("newest", file, sha)) == null && Updater.Parse("[]") == null);
+            True("update: 1.10 is newer than 1.9", Updater.Parse(json("v1.10.0", file, sha)).Number > Updater.Parse(json("1.9.5", file, sha)).Number);
+
             Console.WriteLine(failed == 0 ? "All checks passed." : failed + " checks failed.");
             return failed == 0 ? 0 : 1;
         }

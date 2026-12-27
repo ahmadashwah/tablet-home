@@ -87,6 +87,22 @@ proves it was the bottom edge and makes the screen's rotation irrelevant. It nee
 wait while touch reports stream in. A window still open 1.5 s after it was told to close comes
 forward, because it probably asks something. Checked with simulated touch; not with a real
 finger or an upright screen.
+2026-12-27, edit mode (asked for by the operator): hold an empty place on the pages. Icons wiggle,
+move without a hold, and have a badge that asks: hide (from the Dock: back to the pages), or open
+Windows' list of installed apps. The app list is read again for 30 minutes after that. A link to the
+page of one Store app only opened the same list. Ends with Done, a tap on the wallpaper, Esc, search, the app switcher or going home. Checked
+with simulated touch in a separate window; not with a real finger.
+2026-12-27, Dock follows taskbar pins (asked for by the operator): read from the `Favorites` value of
+Explorer's `Taskband` registry key, whose layout is undocumented; an unexpected layout is ignored.
+Only changes count from the first look on (`pins=` in the settings). One way: Windows has no
+supported way for a program to pin another app. Checked with a copy of the list; not by pinning.
+2026-12-27, hidden taskbar icons open below their button: Windows' own panel, which it opens at
+the taskbar each time, gets an empty shape first and then rolls down below the button. The shape is
+put back when it is done, after 3 s, on exit, and by the guard after a crash.
+2026-12-27, updates (asked for by the operator): "Check for updates" above Exit in the tray menu.
+Takes `TabletHome.exe` from the latest GitHub release, only from this repository, and checks its
+SHA-256 as reported by GitHub and its version. The running program is renamed, the new one starts
+with `/after <pid>`. Rehearsed with a local server: damaged file, good update, no connection.
 Validation: checks passed for p1, p3 and p4 (see their shards); finger use not tested
 Audit: self-audit by the author, 1 round, closed; findings repaired in place. No
 independent auditor was used.

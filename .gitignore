@@ -1,0 +1,11 @@
+# Built app
+*.exe
+
+# Personal to each computer: settings, icons copied from installed apps, state, logs
+settings.txt
+icons/
+restore-double-click.flag
+error.log
+
+# Local copies of earlier versions
+backup/

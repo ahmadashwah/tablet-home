@@ -1,0 +1,2014 @@
+// TabletHome: an iPad-style home screen that appears when the keyboard is detached.
+// Builds with the C# 5 compiler that ships with Windows (see build.ps1).
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Runtime.Versioning;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Animation;
+using System.Windows.Media.Imaging;
+using System.Windows.Shapes;
+using System.Windows.Threading;
+using WF = System.Windows.Forms;
+
+[assembly: TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
+
+namespace TabletHome
+{
+    enum Mode { Auto = 0, Tablet = 1, Desktop = 2 }
+
+    class AppEntry
+    {
+        public string Name, Id;
+        ImageSource icon;
+        public bool IsPale; // nearly white icon that needs a coloured tile behind it
+
+        public ImageSource Icon
+        {
+            get { return icon; }
+            set
+            {
+                icon = value;
+                var b = value as BitmapSource;
+                if (b == null) return;
+                var c = new FormatConvertedBitmap(b, PixelFormats.Bgra32, null, 0);
+                var px = new byte[c.PixelWidth * c.PixelHeight * 4];
+                c.CopyPixels(px, c.PixelWidth * 4, 0);
+                int solid = 0, white = 0;
+                for (int i = 0; i < px.Length; i += 4)
+                {
+                    if (px[i + 3] < 128) continue;
+                    solid++;
+                    if (px[i] > 225 && px[i + 1] > 225 && px[i + 2] > 225) white++;
+                }
+                IsPale = solid > 0 && white > solid * 0.9;
+            }
+        }
+    }
+
+    static class Native
+    {
+        public delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time);
+        public delegate bool EnumProc(IntPtr hwnd, IntPtr l);
+        [DllImport("user32.dll")] public static extern int GetSystemMetrics(int i);
+        [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint min, uint max, IntPtr mod, WinEventProc proc, uint pid, uint tid, uint flags);
+        [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc p, IntPtr l);
+        [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr h, int i);
+        [DllImport("user32.dll")] public static extern int SetWindowLong(IntPtr h, int i, int v);
+        [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+        [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
+        [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+        [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int pid);
+        [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int RegisterWindowMessage(string s);
+        [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
+        [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out int v, int size);
+        [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr h);
+        [DllImport("gdi32.dll")] public static extern int GetDIBits(IntPtr dc, IntPtr bmp, uint start, uint lines, byte[] bits, ref BITMAPINFOHEADER bi, uint usage);
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+        public static extern void SHCreateItemFromParsingName(string path, IntPtr ctx, [In, MarshalAs(UnmanagedType.LPStruct)] Guid iid, [MarshalAs(UnmanagedType.Interface)] out IShellItemImageFactory item);
+        [DllImport("shell32.dll")] public static extern void SHGetSetSettings(ref SHELLSTATE s, uint mask, bool set);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int left, top, right, bottom; }
+        [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+        [DllImport("user32.dll")] public static extern int GetWindowRgnBox(IntPtr h, out RECT r);
+        [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int x, y; }
+        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT p);
+        [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
+        [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, int data, UIntPtr extra);
+
+        // A normal click at a place on the screen, also when the mouse buttons are swapped.
+        public static void ClickAt(int x, int y)
+        {
+            bool swapped = GetSystemMetrics(23) != 0;
+            SetCursorPos(x, y);
+            mouse_event(swapped ? 8u : 2u, 0, 0, 0, UIntPtr.Zero);
+            mouse_event(swapped ? 16u : 4u, 0, 0, 0, UIntPtr.Zero);
+        }
+
+        [DllImport("user32.dll")] public static extern bool GetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
+        [DllImport("user32.dll")] public static extern bool SetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WINDOWPLACEMENT { public int length, flags, showCmd, minX, minY, maxX, maxY, left, top, right, bottom; }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        public struct SHELLSTATE { public uint Flags1, Unused1, Unused2; public int Sort, SortDir; public uint Version, NotUsed, Flags2; }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr h, StringBuilder s, int max);
+        [DllImport("user32.dll")] static extern uint SendInput(uint count, INPUT[] inputs, int size);
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct KEYBDINPUT { public ushort vk, scan; public uint flags, time; public IntPtr extra; }
+        // The trailing field pads this to the size of the native union (64-bit).
+        [StructLayout(LayoutKind.Sequential)]
+        struct INPUT { public uint type; public KEYBDINPUT ki; public long pad; }
+
+        public static readonly IntPtr OwnKey = new IntPtr(0x54484F4D); // marks keys sent by this program
+
+        static INPUT Key(byte vk, bool up)
+        {
+            var i = new INPUT(); i.type = 1; i.ki.vk = vk;
+            i.ki.flags = (vk == 0x5B || vk == 0x5C ? 1u : 0u) | (up ? 2u : 0u); // the Win keys are extended keys
+            i.ki.extra = OwnKey;
+            return i;
+        }
+
+        // Presses Win plus a key. All four events go in one batch so nothing can slip in between.
+        public static void WinShortcut(byte vk)
+        {
+            var all = new[] { Key(0x5B, false), Key(vk, false), Key(vk, true), Key(0x5B, true) };
+            int size = Marshal.SizeOf(typeof(INPUT));
+            uint sent = SendInput(4, all, size);
+            if (sent > 0 && sent < 4) SendInput(2, new[] { Key(vk, true), Key(0x5B, true) }, size); // never leave Win held down
+        }
+
+        // Windows lets a program come forward only after input. An empty mouse event counts as that.
+        public static bool BringForward(IntPtr h)
+        {
+            if (GetForegroundWindow() == h) return true;
+            SendInput(1, new[] { new INPUT() }, Marshal.SizeOf(typeof(INPUT)));
+            return SetForegroundWindow(h);
+        }
+
+        public static void Press(byte vk) { SendInput(2, new[] { Key(vk, false), Key(vk, true) }, Marshal.SizeOf(typeof(INPUT))); }
+
+        // Lets go of the Win key without opening Start: Windows only opens it when no other key
+        // was pressed in between, so an unused key goes first.
+        public static void ReleaseWinQuietly(byte vk)
+        {
+            SendInput(3, new[] { Key(0xE8, false), Key(0xE8, true), Key(vk, true) }, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        public delegate IntPtr KeyProc(int code, IntPtr msg, ref KEYINFO k);
+        [StructLayout(LayoutKind.Sequential)]
+        public struct KEYINFO { public uint vk, scan, flags, time; public IntPtr extra; }
+        [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetWindowsHookEx(int id, KeyProc proc, IntPtr module, uint thread);
+        [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr h);
+        [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr h, int code, IntPtr msg, ref KEYINFO k);
+        [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string name);
+        public static bool IsDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+        [DllImport("powrprof.dll")] static extern bool GetPwrCapabilities([Out] byte[] caps);
+
+        // PCs with modern standby, such as Surface, sleep by turning the screen off.
+        public static bool SleepsWithScreen()
+        {
+            var caps = new byte[128];
+            return GetPwrCapabilities(caps) && caps[20] != 0; // AoAc
+        }
+
+        public static string ClassOf(IntPtr h)
+        {
+            var s = new StringBuilder(128);
+            GetClassName(h, s, s.Capacity);
+            return s.ToString();
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct SIZE { public int cx, cy; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct BITMAPINFOHEADER
+        {
+            public uint biSize; public int biWidth, biHeight; public ushort biPlanes, biBitCount;
+            public uint biCompression, biSizeImage; public int biXPels, biYPels; public uint biClrUsed, biClrImportant;
+        }
+
+        [ComImport, Guid("bcc18b79-ba16-442f-80c4-8a59c30c463b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        public interface IShellItemImageFactory { [PreserveSig] int GetImage(SIZE size, int flags, out IntPtr hbm); }
+
+        public static ImageSource LoadIcon(string appId, int px)
+        {
+            IntPtr hbm = IntPtr.Zero;
+            try
+            {
+                IShellItemImageFactory f;
+                SHCreateItemFromParsingName("shell:AppsFolder\\" + appId, IntPtr.Zero, typeof(IShellItemImageFactory).GUID, out f);
+                SIZE s; s.cx = px; s.cy = px;
+                if (f.GetImage(s, 4 /* icon only */, out hbm) != 0) return null;
+                var bi = new BITMAPINFOHEADER();
+                bi.biSize = 40; bi.biWidth = px; bi.biHeight = -px; bi.biPlanes = 1; bi.biBitCount = 32;
+                var bits = new byte[px * px * 4];
+                IntPtr dc = GetDC(IntPtr.Zero);
+                int got = GetDIBits(dc, hbm, 0, (uint)px, bits, ref bi, 0);
+                ReleaseDC(IntPtr.Zero, dc);
+                if (got == 0) return null;
+                var src = BitmapSource.Create(px, px, 96, 96, PixelFormats.Pbgra32, null, bits, px * 4);
+                src.Freeze();
+                return src;
+            }
+            catch { return null; }
+            finally { if (hbm != IntPtr.Zero) DeleteObject(hbm); }
+        }
+    }
+
+    // Plain-text settings stored beside the exe.
+    class Settings
+    {
+        readonly string path;
+        public Mode Mode = Mode.Auto;
+        public List<string> Dock = new List<string>();
+        public HashSet<string> Hidden = new HashSet<string>();
+        public HashSet<string> Shown = new HashSet<string>();
+        public readonly List<string> Order = new List<string>(); // pages: app ids and folder keys
+        public readonly List<Folder> Folders = new List<Folder>();
+        public double FloatY = 0.5;
+        public bool FirstRun = true;
+        public bool WinKey = true; // the Windows key and Start button open this home screen
+
+        public Settings(string p)
+        {
+            path = p;
+            if (!File.Exists(p)) return;
+            FirstRun = false;
+            var filed = new List<string>();
+            foreach (var line in File.ReadAllLines(p))
+            {
+                int i = line.IndexOf('=');
+                if (i < 0) continue;
+                string k = line.Substring(0, i), v = line.Substring(i + 1);
+                if (k == "mode") Enum.TryParse(v, true, out Mode);
+                else if (k == "dock") Dock.Add(v);
+                else if (k == "winkey") WinKey = v != "off";
+                else if (k == "hide") Hidden.Add(v);
+                else if (k == "show") Shown.Add(v);
+                else if (k == "order") Order.Add(v);
+                else if (k == "infolder") filed.Add(v);
+                else if (k == "folder")
+                {
+                    int b = v.IndexOf('|');
+                    if (b > 0 && !Folders.Any(f => f.Id == v.Substring(0, b))) Folders.Add(new Folder { Id = v.Substring(0, b), Name = Layout.CleanName(v.Substring(b + 1)) });
+                }
+                else if (k == "floatY") double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out FloatY);
+            }
+            // An app whose folder is missing is simply shown on the pages.
+            var placed = new HashSet<string>();
+            foreach (var x in filed)
+            {
+                int b = x.IndexOf('|');
+                var home = b < 0 ? null : Folders.FirstOrDefault(f => f.Id == x.Substring(0, b));
+                if (home != null && placed.Add(x.Substring(b + 1))) home.Apps.Add(x.Substring(b + 1));
+            }
+            Folders.RemoveAll(f => f.Apps.Count == 0);
+        }
+
+        public void Save()
+        {
+            var l = new List<string>();
+            l.Add("mode=" + Mode);
+            l.Add("floatY=" + FloatY.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            if (!WinKey) l.Add("winkey=off");
+            l.AddRange(Dock.Select(x => "dock=" + x));
+            l.AddRange(Hidden.Select(x => "hide=" + x));
+            l.AddRange(Shown.Select(x => "show=" + x));
+            l.AddRange(Order.Select(x => "order=" + x));
+            l.AddRange(Folders.Select(f => "folder=" + f.Id + "|" + f.Name));
+            l.AddRange(Folders.SelectMany(f => f.Apps.Select(x => "infolder=" + f.Id + "|" + x)));
+            // Write a full copy first, so an interrupted save cannot damage the real file.
+            try
+            {
+                string tmp = path + ".tmp";
+                using (var f = new FileStream(tmp, FileMode.Create))
+                {
+                    var w = new StreamWriter(f);
+                    foreach (var x in l) w.WriteLine(x);
+                    w.Flush();
+                    f.Flush(true);
+                }
+                if (File.Exists(path)) File.Replace(tmp, path, null); else File.Move(tmp, path);
+            }
+            catch { }
+        }
+    }
+
+    class Folder
+    {
+        public string Id, Name;
+        public readonly List<string> Apps = new List<string>();
+        public string Key { get { return "folder:" + Id; } }
+    }
+
+    // Where things go on the home screen. An app is in one place only: the Dock, a folder or the pages.
+    // "shown" is always the list of keys on the pages, in the order the user sees them.
+    static class Layout
+    {
+        public const int DockLimit = 8;
+
+        // Saved keys that are on show come first, in their order; the rest follow as given.
+        public static List<string> Arrange(IEnumerable<string> saved, IEnumerable<string> present)
+        {
+            var all = present.ToList();
+            var left = new HashSet<string>(all);
+            var result = saved.Where(k => left.Remove(k)).ToList();
+            result.AddRange(all.Where(k => left.Contains(k)));
+            return result;
+        }
+
+        // Writes down the order on screen. Keys that are not on show keep their place.
+        static void Remember(Settings s, IEnumerable<string> shown)
+        {
+            var known = new HashSet<string>(s.Order);
+            s.Order.AddRange(shown.Where(k => known.Add(k)));
+        }
+
+        static void LeaveFolder(Settings s, string app)
+        {
+            foreach (var f in s.Folders.Where(x => x.Apps.Contains(app)).ToList())
+            {
+                f.Apps.Remove(app);
+                if (f.Apps.Count == 0) { s.Folders.Remove(f); s.Order.Remove(f.Key); }
+            }
+        }
+
+        // Puts an app or folder in front of another key, or last when "before" is null.
+        public static void PutOnPages(Settings s, IEnumerable<string> shown, string key, string before)
+        {
+            if (key == before) return;
+            Remember(s, shown);
+            s.Order.Remove(key);
+            int i = before == null ? -1 : s.Order.IndexOf(before);
+            s.Order.Insert(i < 0 ? s.Order.Count : i, key);
+            s.Dock.Remove(key);
+            LeaveFolder(s, key); // last, because it may remove the folder that marks the place
+        }
+
+        // Adds an app to a folder, or makes a new folder in the place of the app it was dropped on.
+        public static void PutTogether(Settings s, IEnumerable<string> shown, string target, string app)
+        {
+            if (target == app) return;
+            var f = s.Folders.FirstOrDefault(x => x.Key == target);
+            if (f != null && f.Apps.Contains(app)) return;
+            Remember(s, shown);
+            if (f == null)
+            {
+                f = new Folder { Id = Guid.NewGuid().ToString("N").Substring(0, 12), Name = CleanName("") };
+                s.Folders.Add(f);
+                int i = s.Order.IndexOf(target);
+                if (i < 0) s.Order.Add(f.Key); else s.Order[i] = f.Key;
+                LeaveFolder(s, target); s.Dock.Remove(target);
+                f.Apps.Add(target);
+            }
+            LeaveFolder(s, app); s.Dock.Remove(app); s.Order.Remove(app);
+            f.Apps.Add(app);
+        }
+
+        // Uninstalled apps do not count towards the limit.
+        public static bool DockHasRoom(Settings s, Func<string, bool> installed) { return s.Dock.Count(installed) < DockLimit; }
+
+        public static bool PutInDock(Settings s, string app, string before, Func<string, bool> installed)
+        {
+            if (!s.Dock.Contains(app) && !DockHasRoom(s, installed)) return false;
+            if (app == before) return true;
+            s.Dock.Remove(app);
+            int i = before == null ? -1 : s.Dock.IndexOf(before);
+            s.Dock.Insert(i < 0 ? s.Dock.Count : i, app);
+            LeaveFolder(s, app);
+            return true;
+        }
+
+        public static string CleanName(string name)
+        {
+            name = (name ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
+            return name == "" ? "Folder" : name;
+        }
+    }
+
+    // Makes Explorer icons open with one tap in tablet mode, then puts the old setting back.
+    class SingleTap
+    {
+        const uint Mask = 0x80, DoubleClickBit = 0x20;
+        readonly string marker;
+        public SingleTap(string markerPath) { marker = markerPath; Request(false); }
+
+        // The change is broadcast to every window and can block, so it runs off the UI thread.
+        volatile bool wanted;
+        public void Request(bool on)
+        {
+            wanted = on;
+            ThreadPool.QueueUserWorkItem(delegate { Sync(); });
+        }
+        public void Finish() { wanted = false; Sync(); }
+        void Sync() { lock (this) { if (wanted) Enable(); else Restore(); } }
+
+        void Enable()
+        {
+            var s = new Native.SHELLSTATE();
+            Native.SHGetSetSettings(ref s, Mask, false);
+            if ((s.Flags1 & DoubleClickBit) == 0) return; // already single-click
+            try { File.WriteAllText(marker, "double-click was on"); } catch { return; }
+            Set(false);
+        }
+        void Restore()
+        {
+            if (!File.Exists(marker)) return;
+            Set(true);
+            try { File.Delete(marker); } catch { }
+        }
+        static void Set(bool doubleClick)
+        {
+            var s = new Native.SHELLSTATE();
+            Native.SHGetSetSettings(ref s, Mask, false);
+            if (doubleClick) s.Flags1 |= DoubleClickBit; else s.Flags1 &= ~DoubleClickBit;
+            Native.SHGetSetSettings(ref s, Mask, true);
+        }
+    }
+
+    // Opens ordinary app windows maximized while in tablet mode, and restores them afterwards.
+    class Maximizer
+    {
+        readonly HashSet<IntPtr> handled = new HashSet<IntPtr>();
+        readonly HashSet<IntPtr> changed = new HashSet<IntPtr>();
+        public event Action<IntPtr> NewWindow;
+
+        public static bool IsAppWindow(IntPtr h)
+        {
+            if (!Native.IsWindowVisible(h) || Native.GetWindow(h, 4) != IntPtr.Zero) return false;
+            int style = Native.GetWindowLong(h, -16), ex = Native.GetWindowLong(h, -20);
+            const int need = 0x00010000 | 0x00040000; // maximize box + resizable
+            if ((style & need) != need || (style & 0x40000000) != 0 || (ex & 0x80) != 0) return false;
+            int cloaked;
+            if (Native.DwmGetWindowAttribute(h, 14, out cloaked, 4) == 0 && cloaked != 0) return false;
+            uint pid; Native.GetWindowThreadProcessId(h, out pid);
+            return pid != (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+        }
+
+        public void Consider(IntPtr h)
+        {
+            if (handled.Contains(h) || !IsAppWindow(h) || Native.IsIconic(h)) return;
+            handled.Add(h);
+            if (!Native.IsZoomed(h)) { changed.Add(h); Native.ShowWindowAsync(h, 3); }
+            if (NewWindow != null) NewWindow(h);
+        }
+
+        public bool Knows(IntPtr h) { return handled.Contains(h); }
+        public void Forget(IntPtr h) { handled.Remove(h); }
+
+        public void Enter()
+        {
+            handled.Clear(); changed.Clear();
+            Native.EnumWindows(delegate(IntPtr h, IntPtr l) { Consider(h); return true; }, IntPtr.Zero);
+        }
+
+        public void Leave()
+        {
+            foreach (var h in changed)
+            {
+                if (!Native.IsWindow(h)) continue;
+                if (Native.IsIconic(h))
+                {
+                    // Stay minimized, but come back at the original size instead of maximized.
+                    var wp = new Native.WINDOWPLACEMENT();
+                    wp.length = Marshal.SizeOf(wp);
+                    if (Native.GetWindowPlacement(h, ref wp) && (wp.flags & 2) != 0)
+                    {
+                        wp.flags = (wp.flags & ~2) | 4; // drop restore-to-maximized; apply asynchronously
+                        wp.showCmd = 7;                 // minimized, not activated
+                        Native.SetWindowPlacement(h, ref wp);
+                    }
+                }
+                else if (Native.IsZoomed(h)) Native.ShowWindowAsync(h, 4);
+            }
+            handled.Clear(); changed.Clear();
+        }
+    }
+
+    // Tells a Win key pressed on its own from one used in a shortcut.
+    class WinTap
+    {
+        bool down, alone;
+
+        // "fresh" is false while a held key repeats; "others" means Ctrl, Alt or Shift is held.
+        // True when the Win key is released and nothing else was pressed.
+        public bool Feed(bool win, bool up, bool fresh, bool others)
+        {
+            if (!win) { if (!up) alone = false; return false; }
+            if (!up) { if (fresh || !down) { down = true; alone = !others; } return false; }
+            bool tap = down && alone;
+            down = alone = false;
+            return tap;
+        }
+    }
+
+    // Watches the Win key. It has its own thread, because Windows waits for the answer on every
+    // key press and the home screen may be busy.
+    class WinKeyWatcher
+    {
+        readonly Action pressed;
+        readonly Dispatcher ui = Dispatcher.CurrentDispatcher;
+        readonly WinTap tap = new WinTap();
+        Native.KeyProc proc; IntPtr hook; Dispatcher own;
+        long startAskedFor; // when Ctrl+Esc was pressed, the way to the normal Start menu
+
+        public WinKeyWatcher(Action onPressed) { pressed = onPressed; }
+
+        public bool StartWanted { get { return DateTime.UtcNow.Ticks - Interlocked.Read(ref startAskedFor) < TimeSpan.TicksPerSecond * 2; } }
+
+        public void Set(bool on)
+        {
+            if (on == (own != null)) return;
+            if (!on) { own.BeginInvokeShutdown(DispatcherPriority.Send); own = null; return; }
+            var ready = new ManualResetEvent(false);
+            var th = new Thread(delegate()
+            {
+                own = Dispatcher.CurrentDispatcher;
+                proc = OnKey;
+                hook = Native.SetWindowsHookEx(13, proc, Native.GetModuleHandle(null), 0);
+                ready.Set();
+                Dispatcher.Run();
+                if (hook != IntPtr.Zero) Native.UnhookWindowsHookEx(hook);
+                hook = IntPtr.Zero;
+            });
+            th.IsBackground = true; th.Priority = ThreadPriority.AboveNormal; th.Start();
+            ready.WaitOne();
+        }
+
+        IntPtr OnKey(int code, IntPtr msg, ref Native.KEYINFO k)
+        {
+            if (code == 0 && k.extra != Native.OwnKey)
+            {
+                bool win = k.vk == 0x5B || k.vk == 0x5C, up = (k.flags & 0x80) != 0;
+                if (k.vk == 0x1B && !up && Native.IsDown(0x11)) Interlocked.Exchange(ref startAskedFor, DateTime.UtcNow.Ticks);
+                bool fresh = win && !up && !Native.IsDown((int)k.vk);
+                bool others = win && (Native.IsDown(0x10) || Native.IsDown(0x11) || Native.IsDown(0x12));
+                if (tap.Feed(win, up, fresh, others))
+                {
+                    Native.ReleaseWinQuietly((byte)k.vk);
+                    ui.BeginInvoke(pressed);
+                    return new IntPtr(1); // replaced by the quiet release
+                }
+            }
+            return Native.CallNextHookEx(hook, code, msg, ref k);
+        }
+    }
+
+    enum Zone { None, Reorder, Folder, Dock, PageBack, PageForward }
+
+    class HomeWindow : Window
+    {
+        readonly Controller ctl;
+        readonly Grid root = new Grid();
+        readonly Canvas strip = new Canvas();
+        readonly Grid pageArea = new Grid();
+        readonly TranslateTransform shift = new TranslateTransform();
+        readonly StackPanel dots = new StackPanel();
+        readonly StackPanel dockPanel = new StackPanel();
+        readonly TextBlock clock = new TextBlock(), date = new TextBlock(), battery = new TextBlock(), charging = Glyph("\uE945", 15);
+        readonly TextBox search = new TextBox();
+        readonly Grid overlay = new Grid();
+        readonly DispatcherTimer hold = new DispatcherTimer();
+        int page, pages = 1;
+        int cols = 1, rows = 1; double stepX = 1, stepY = 1;
+
+        // The press in progress.
+        bool pressed, dragging, lifted, vertical, rebuildLater;
+        Point start, last; double startShift, startScroll;
+        FrameworkElement pressArea, pressedTile;
+
+        // The icon being carried, the icons around it, and the open place kept for it (-1: none).
+        readonly Border dock = new Border();
+        readonly Canvas dragLayer = new Canvas { IsHitTestVisible = false };
+        readonly DispatcherTimer dwell = new DispatcherTimer();
+        object carried; FrameworkElement ghost;
+        List<FrameworkElement> others = new List<FrameworkElement>();
+        int gap = -1, startGap = -1, zoneIndex = -1;
+        Zone zone; bool zoneReady;
+
+        // The folder that is open, if any.
+        Folder openFolder; Border folderPanel; TextBox folderName; WrapPanel folderTiles; ScrollViewer folderScroll;
+
+        public IntPtr Handle { get { return new WindowInteropHelper(this).Handle; } }
+
+        public HomeWindow(Controller c)
+        {
+            ctl = c;
+            Title = "Tablet Home";
+            WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; ShowInTaskbar = false;
+            FontFamily = new FontFamily("Segoe UI Variable Display, Segoe UI");
+            Foreground = Brushes.White; Background = Brushes.Black;
+            Stylus.SetIsPressAndHoldEnabled(this, false);
+            Stylus.SetIsFlicksEnabled(this, false);
+            Stylus.SetIsTapFeedbackEnabled(this, false);
+            Content = root;
+            root.Focusable = true; root.FocusVisualStyle = null; // keeps the keyboard here, for typing to search
+            PreviewTextInput += TypeToSearch;
+            Build();
+            TrackRoot();
+            SizeChanged += delegate { if (pressed) CancelPress(); Rebuild(); };
+            Closing += delegate(object s, System.ComponentModel.CancelEventArgs e) { e.Cancel = !ctl.Exiting; };
+            KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Escape) { search.Text = ""; overlay.Visibility = Visibility.Collapsed; } };
+            SourceInitialized += delegate { Native.SetWindowLong(Handle, -20, Native.GetWindowLong(Handle, -20) | 0x80); };
+        }
+
+        static Brush Tint(byte a, byte v) { var b = new SolidColorBrush(Color.FromArgb(a, v, v, v)); b.Freeze(); return b; }
+
+        // Typing anywhere on the home screen searches, like in the Start menu.
+        void TypeToSearch(object s, TextCompositionEventArgs e)
+        {
+            if (Keyboard.FocusedElement is TextBox || pressed || string.IsNullOrWhiteSpace(e.Text) || char.IsControl(e.Text[0])) return;
+            e.Handled = true;
+            overlay.Visibility = Visibility.Collapsed;
+            search.Focus();
+            search.Text += e.Text;
+            search.CaretIndex = search.Text.Length;
+        }
+
+        void Build()
+        {
+            RefreshWallpaper();
+            root.Children.Add(new Border { Background = Tint(95, 0) });
+
+            var g = new Grid();
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.RowDefinitions.Add(new RowDefinition());
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            g.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            root.Children.Add(g);
+
+            // Header: clock on the left, search in the middle, battery and buttons on the right.
+            var head = new Grid { Margin = new Thickness(40, 24, 40, 8) };
+            // The right column keeps room for its buttons when the screen is upright.
+            for (int i = 0; i < 3; i++) head.ColumnDefinitions.Add(new ColumnDefinition { Width = i == 1 ? new GridLength(1.3, GridUnitType.Star) : new GridLength(1, GridUnitType.Star), MinWidth = i == 2 ? 360 : 0 });
+            g.Children.Add(head);
+            var time = new StackPanel { Background = Brushes.Transparent, HorizontalAlignment = HorizontalAlignment.Left, MinHeight = 48 };
+            OnTap(time, "Notifications and calendar", delegate { ctl.Shortcut(Controller.KeyNotifications); });
+            clock.FontSize = 46; clock.FontWeight = FontWeights.SemiBold;
+            date.FontSize = 17; date.Opacity = 0.9;
+            time.Children.Add(clock); time.Children.Add(date);
+            head.Children.Add(time);
+
+            var box = new Border { CornerRadius = new CornerRadius(24), Height = 48, Background = Tint(70, 255), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 12, 0) };
+            var inner = new Grid();
+            var hint = new TextBlock { Text = "Search apps", FontSize = 18, Opacity = 0.8, Margin = new Thickness(22, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
+            search.Background = Brushes.Transparent; search.BorderThickness = new Thickness(0); search.Foreground = Brushes.White; search.CaretBrush = Brushes.White;
+            search.FontSize = 18; search.Padding = new Thickness(18, 0, 18, 0); search.VerticalContentAlignment = VerticalAlignment.Center;
+            search.TextChanged += delegate { hint.Visibility = search.Text == "" ? Visibility.Visible : Visibility.Collapsed; page = 0; Rebuild(); };
+            search.KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Enter && search.Text.Trim() != "") { var a = Found(search.Text.Trim()).FirstOrDefault(); if (a != null) Open(a); } };
+            inner.Children.Add(search); inner.Children.Add(hint); box.Child = inner;
+            Grid.SetColumn(box, 1); head.Children.Add(box);
+
+            var right = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            // Always shows its symbol, so it can be tapped even without a battery reading.
+            var status = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            status.Children.Add(Glyph("\uE9E9", 20));
+            battery.FontSize = 17; battery.VerticalAlignment = VerticalAlignment.Center; battery.Margin = new Thickness(8, 0, 0, 0);
+            status.Children.Add(battery);
+            charging.Visibility = Visibility.Collapsed;
+            status.Children.Add(charging);
+            var quick = new Border { Height = 48, CornerRadius = new CornerRadius(24), Background = Tint(70, 255), Padding = new Thickness(14, 0, 14, 0), Child = status };
+            OnTap(quick, "Quick Settings", delegate { ctl.Shortcut(Controller.KeyQuickSettings); });
+            right.Children.Add(quick);
+            right.Children.Add(RoundButton("\uE71D", "Widgets", delegate { ctl.Shortcut(Controller.KeyWidgets); }));
+            right.Children.Add(RoundButton("\uE7C4", "Open apps", delegate { ctl.TaskView(); }));
+            right.Children.Add(RoundButton("\uE7F4", "Windows desktop", delegate { ctl.ShowDesktop(); }));
+            right.Children.Add(RoundButton("\uE7E8", "Power", ShowPowerMenu));
+            Grid.SetColumn(right, 2); head.Children.Add(right);
+
+            // Swipeable pages.
+            pageArea.Background = Brushes.Transparent; pageArea.ClipToBounds = true;
+            strip.RenderTransform = shift; strip.HorizontalAlignment = HorizontalAlignment.Left; strip.VerticalAlignment = VerticalAlignment.Top;
+            pageArea.Children.Add(strip);
+            pageArea.SizeChanged += delegate { Rebuild(); };
+            Grid.SetRow(pageArea, 1); g.Children.Add(pageArea);
+            Track(pageArea);
+
+            dots.Orientation = Orientation.Horizontal; dots.HorizontalAlignment = HorizontalAlignment.Center; dots.Margin = new Thickness(0, 6, 0, 12); dots.Height = 10;
+            Grid.SetRow(dots, 2); g.Children.Add(dots);
+
+            dock.CornerRadius = new CornerRadius(30); dock.Background = Tint(80, 255); dock.HorizontalAlignment = HorizontalAlignment.Center; dock.Margin = new Thickness(0, 0, 0, 26); dock.Padding = new Thickness(14, 12, 14, 12); dock.MinHeight = 104; dock.MinWidth = 120;
+            dockPanel.Orientation = Orientation.Horizontal; dock.Child = dockPanel;
+            Grid.SetRow(dock, 3); g.Children.Add(dock);
+            Track(dock);
+
+            overlay.Background = Tint(150, 0); overlay.Visibility = Visibility.Collapsed;
+            bool overlayDown = false;
+            overlay.IsVisibleChanged += delegate { overlayDown = false; if (overlay.Visibility != Visibility.Visible) LeaveFolder(); };
+            overlay.MouseLeftButtonDown += delegate { overlayDown = true; };
+            overlay.MouseLeftButtonUp += delegate { if (overlayDown) overlay.Visibility = Visibility.Collapsed; };
+            root.Children.Add(overlay);
+            root.Children.Add(dragLayer);
+        }
+
+        DateTime wallpaperStamp = DateTime.MaxValue;
+
+        public void RefreshWallpaper()
+        {
+            // A missing file reports a fixed old date, so this is safe without an existence check.
+            var stamp = File.GetLastWriteTimeUtc(WallpaperPath);
+            if (stamp == wallpaperStamp) return;
+            wallpaperStamp = stamp;
+            root.Background = Wallpaper();
+        }
+
+        static readonly string WallpaperPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Themes\TranscodedWallpaper");
+
+        static Brush Wallpaper()
+        {
+            try
+            {
+                var b = new BitmapImage();
+                // IgnoreImageCache: the path stays the same when the picture changes.
+                b.BeginInit(); b.CacheOption = BitmapCacheOption.OnLoad; b.CreateOptions = BitmapCreateOptions.IgnoreImageCache; b.DecodePixelWidth = 1920; b.UriSource = new Uri(WallpaperPath); b.EndInit(); b.Freeze();
+                return new ImageBrush(b) { Stretch = Stretch.UniformToFill };
+            }
+            catch { return new LinearGradientBrush(Color.FromRgb(38, 70, 140), Color.FromRgb(110, 60, 130), 60); }
+        }
+
+        FrameworkElement RoundButton(string glyph, string tip, Action act)
+        {
+            var b = new Border { Width = 48, Height = 48, CornerRadius = new CornerRadius(24), Background = Tint(70, 255), Margin = new Thickness(8, 0, 0, 0), ToolTip = tip };
+            b.Child = Glyph(glyph, 20);
+            OnTap(b, tip, act);
+            return b;
+        }
+
+        static TextBlock Glyph(string glyph, double size)
+        {
+            return new TextBlock { Text = glyph, FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = size, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        }
+
+        static void OnTap(FrameworkElement f, string name, Action act)
+        {
+            System.Windows.Automation.AutomationProperties.SetName(f, name);
+            f.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; act(); };
+        }
+
+        // One gesture handler covers tap, hold, dragging icons, page swipe and pull down to search,
+        // for touch, pen and mouse. The root element takes the pointer, because the panel a drag
+        // started in may close while the finger is still down.
+        void Track(FrameworkElement area) { area.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { Press(area, e); }; }
+
+        void TrackRoot()
+        {
+            root.MouseMove += delegate(object s, MouseEventArgs e) { if (pressed) PointerMoved(e.GetPosition(this)); };
+            root.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { if (pressed) Release(e.GetPosition(this)); };
+            root.LostMouseCapture += delegate(object s, MouseEventArgs e) { if (pressed && e.OriginalSource == root) CancelPress(); };
+            IsVisibleChanged += delegate { if (pressed) CancelPress(); };
+            pageArea.MouseWheel += delegate(object s, MouseWheelEventArgs e)
+            {
+                if (pressed) return;
+                int n = Math.Max(0, Math.Min(pages - 1, page + (e.Delta < 0 ? 1 : -1)));
+                if (n != page) { page = n; GoToPage(true); }
+            };
+            hold.Interval = TimeSpan.FromMilliseconds(550);
+            hold.Tick += delegate
+            {
+                hold.Stop();
+                if (!pressed || dragging || pressedTile == null) return;
+                lifted = true; pressedTile.Opacity = 1; Grow(pressedTile, 1.12);
+            };
+            dwell.Tick += delegate { dwell.Stop(); Dwelled(); };
+        }
+
+        static void Grow(FrameworkElement f, double scale)
+        {
+            f.RenderTransformOrigin = new Point(0.5, 0.4);
+            f.RenderTransform = scale == 1 ? Transform.Identity : new ScaleTransform(scale, scale);
+        }
+
+        void Press(FrameworkElement area, MouseButtonEventArgs e)
+        {
+            if (pressed) EndPress();
+            var tile = FindTile(e.OriginalSource as DependencyObject);
+            root.Focus();
+            pressed = true; dragging = lifted = vertical = false;
+            pressArea = area;
+            start = last = e.GetPosition(this);
+            startShift = shift.X;
+            startScroll = folderScroll != null ? folderScroll.VerticalOffset : 0;
+            pressedTile = tile;
+            if (tile != null) { tile.Opacity = 0.6; hold.Start(); }
+            root.CaptureMouse();
+        }
+
+        void PointerMoved(Point p)
+        {
+            last = p;
+            if (carried != null) { Carry(p); return; }
+            double dx = p.X - start.X, dy = p.Y - start.Y;
+            if (lifted)
+            {
+                // Search results have an order of their own, so they cannot be rearranged.
+                if (Math.Abs(dx) + Math.Abs(dy) > 12 && search.Text == "") { PickUp(); Carry(p); }
+                return;
+            }
+            if (!dragging && Math.Abs(dx) + Math.Abs(dy) > 14) { dragging = true; vertical = dy > Math.Abs(dx); hold.Stop(); if (pressedTile != null) pressedTile.Opacity = 1; }
+            if (!dragging) return;
+            if (pressArea == folderPanel) folderScroll.ScrollToVerticalOffset(startScroll - dy);
+            if (pressArea != pageArea) return;
+            if (Math.Abs(dx) >= dy) vertical = false; // a sideways swipe may start with a small dip
+            if (vertical) return;
+            if ((page == 0 && dx > 0) || (page == pages - 1 && dx < 0)) dx *= 0.3;
+            shift.BeginAnimation(TranslateTransform.XProperty, null);
+            shift.X = startShift + dx;
+        }
+
+        void Release(Point p)
+        {
+            var tag = pressedTile == null ? null : pressedTile.Tag;
+            bool wasDrag = dragging, wasLifted = lifted;
+            var area = pressArea;
+            double dx = p.X - start.X, dy = p.Y - start.Y;
+            if (carried != null) { Carry(p); DropAt(p); EndPress(); root.ReleaseMouseCapture(); return; }
+            EndPress(); root.ReleaseMouseCapture();
+            if (wasDrag)
+            {
+                if (area != pageArea) return;
+                if (vertical && dy > Math.Abs(dx)) { if (dy >= 90) ctl.Shortcut(Controller.KeySearch); return; }
+                if (dx < -70 && page < pages - 1) page++;
+                else if (dx > 70 && page > 0) page--;
+                GoToPage(true);
+            }
+            else if (tag is Folder) OpenFolder((Folder)tag);
+            else if (tag != null && wasLifted) ShowMenu((AppEntry)tag);
+            else if (tag != null) { overlay.Visibility = Visibility.Collapsed; Open((AppEntry)tag); }
+        }
+
+        void CancelPress() { EndPress(); root.ReleaseMouseCapture(); GoToPage(true); }
+
+        void EndPress()
+        {
+            hold.Stop(); dwell.Stop();
+            pressed = dragging = lifted = false;
+            if (pressedTile != null) { pressedTile.Opacity = 1; Grow(pressedTile, 1); }
+            pressedTile = null;
+            if (carried != null)
+            {
+                carried = null; zone = Zone.None; zoneIndex = -1; zoneReady = false;
+                dragLayer.Children.Clear();
+                dock.Background = Tint(80, 255);
+                rebuildLater = true; // also puts back everything that moved aside
+            }
+            if (rebuildLater) { rebuildLater = false; Rebuild(); }
+        }
+
+        void PickUp()
+        {
+            carried = pressedTile.Tag;
+            others = strip.Children.OfType<FrameworkElement>().Where(t => t.Tag != carried).ToList();
+            gap = startGap = pressArea == pageArea ? strip.Children.IndexOf(pressedTile) : -1;
+            Grow(pressedTile, 1);
+            pressedTile.Opacity = pressArea == pageArea ? 0 : 0.25;
+            ghost = Tile(carried, false);
+            ghost.Opacity = 0.9;
+            Grow(ghost, 1.12);
+            dragLayer.Children.Add(ghost);
+            zone = Zone.None; zoneIndex = -1; zoneReady = false;
+        }
+
+        // Follows the finger and works out what a drop here would do. Nothing moves until the
+        // finger rests for a moment, so icons do not run away from an app on its way to a folder.
+        void Carry(Point p)
+        {
+            Canvas.SetLeft(ghost, p.X - ghost.Width / 2); Canvas.SetTop(ghost, p.Y - 44);
+            Zone z = Zone.None; int i = -1;
+            if (InFolderPanel(p)) { }
+            else
+            {
+                if (overlay.Visibility == Visibility.Visible) overlay.Visibility = Visibility.Collapsed; // dragged out of a folder
+                Locate(p, out z, out i);
+            }
+            if (z == zone && i == zoneIndex) return;
+            if (zoneReady && zone == Zone.Folder) Grow(others[zoneIndex], 1);
+            zone = z; zoneIndex = i; zoneReady = false;
+            dock.Background = Tint((byte)(z == Zone.Dock ? 130 : 80), 255);
+            dwell.Stop();
+            if (z == Zone.None || z == Zone.Dock) return;
+            dwell.Interval = TimeSpan.FromMilliseconds(z == Zone.Reorder ? 220 : z == Zone.Folder ? 400 : 600);
+            dwell.Start();
+        }
+
+        bool InFolderPanel(Point p) { return overlay.Visibility == Visibility.Visible && folderPanel != null && Inside(folderPanel, p, 0); }
+
+        bool Inside(FrameworkElement f, Point p, double extra)
+        {
+            Point q = TranslatePoint(p, f);
+            return q.X >= -extra && q.Y >= -extra && q.X <= f.ActualWidth + extra && q.Y <= f.ActualHeight + extra;
+        }
+
+        void Locate(Point p, out Zone z, out int i)
+        {
+            z = Zone.None; i = -1;
+            if (Inside(dock, p, 16)) { if (carried is AppEntry) z = Zone.Dock; return; }
+            Point q = TranslatePoint(p, pageArea);
+            if (q.Y < 0 || q.Y > pageArea.ActualHeight) return;
+            if (q.X < 36 && page > 0) { z = Zone.PageBack; i = page; return; }
+            if (q.X > pageArea.ActualWidth - 36 && page < pages - 1) { z = Zone.PageForward; i = page; return; }
+            double x = q.X - 40, y = q.Y - 14;
+            int c = Math.Max(0, Math.Min(cols - 1, (int)(x / stepX))), r = Math.Max(0, Math.Min(rows - 1, (int)(y / stepY)));
+            int slot = page * cols * rows + r * cols + c;
+            if (slot == gap) return;
+            int o = gap >= 0 && slot > gap ? slot - 1 : slot; // the icon now showing in that slot
+            if (o >= others.Count) { if (gap != others.Count) { z = Zone.Reorder; i = others.Count; } return; }
+            double cx = x - (c + 0.5) * stepX, cy = y - r * stepY - 40;
+            if (carried is AppEntry && Math.Abs(cx) < 40 && Math.Abs(cy) < 44) { z = Zone.Folder; i = o; return; }
+            i = cx < 0 ? o : o + 1;
+            if (i == gap) i = -1; else z = Zone.Reorder;
+        }
+
+        void Dwelled()
+        {
+            if (carried == null) return;
+            if (zone == Zone.Folder) { zoneReady = true; Grow(others[zoneIndex], 1.22); return; }
+            if (zone == Zone.Reorder)
+            {
+                gap = zoneIndex;
+                int per = cols * rows;
+                pages = Math.Max(1, (others.Count + per) / per);
+                for (int k = 0; k < others.Count; k++) Put(others[k], k < gap ? k : k + 1, true);
+                GoToPage(true);
+            }
+            else if (zone == Zone.PageBack && page > 0) { page--; GoToPage(true); }
+            else if (zone == Zone.PageForward && page < pages - 1) { page++; GoToPage(true); }
+            zone = Zone.None; zoneIndex = -1;
+            Carry(last); // the finger may still be resting on something
+        }
+
+        void DropAt(Point p)
+        {
+            if (InFolderPanel(p)) return; // let go inside its own folder
+            string key = KeyOf(carried);
+            var shown = HomeItems().Select(KeyOf).ToList();
+            var app = carried as AppEntry;
+            if (zone == Zone.Dock)
+            {
+                string before = null;
+                foreach (FrameworkElement t in dockPanel.Children)
+                    if (t.Tag != carried && t.TranslatePoint(new Point(t.ActualWidth / 2, 0), this).X > p.X) { before = KeyOf(t.Tag); break; }
+                if (!Layout.PutInDock(ctl.Set, key, before, ctl.IsInstalled)) return;
+            }
+            else if (zone == Zone.Folder && zoneReady) { Unhide(app); Layout.PutTogether(ctl.Set, shown, KeyOf(others[zoneIndex].Tag), key); }
+            else
+            {
+                int at = zone == Zone.Reorder ? zoneIndex : gap;
+                if (at < 0 || at == startGap) return;
+                Unhide(app);
+                Layout.PutOnPages(ctl.Set, shown, key, at < others.Count ? KeyOf(others[at].Tag) : null);
+            }
+            ctl.Set.Save();
+        }
+
+        // The Dock can hold apps that are kept off the pages. Dragged out, they should stay visible.
+        void Unhide(AppEntry a) { if (a != null && !ctl.OnHome(a)) { ctl.Set.Hidden.Remove(a.Id); ctl.Set.Shown.Add(a.Id); } }
+
+        static FrameworkElement FindTile(DependencyObject d)
+        {
+            while (d != null)
+            {
+                var f = d as FrameworkElement;
+                if (f != null && (f.Tag is AppEntry || f.Tag is Folder)) return f;
+                d = d is Visual ? VisualTreeHelper.GetParent(d) : LogicalTreeHelper.GetParent(d);
+            }
+            return null;
+        }
+
+        static string KeyOf(object item) { var a = item as AppEntry; return a != null ? a.Id : ((Folder)item).Key; }
+        static string NameOf(object item) { var a = item as AppEntry; return a != null ? a.Name : ((Folder)item).Name; }
+
+        void Open(AppEntry a) { ctl.Launch(a); if (search.Text != "") search.Text = ""; }
+
+        static readonly Brush PaleIconPlate = new LinearGradientBrush(Color.FromRgb(58, 134, 230), Color.FromRgb(30, 86, 176), 90);
+
+        static Border Plate(AppEntry a, double size)
+        {
+            var plate = new Border { Width = size, Height = size, CornerRadius = new CornerRadius(size / 4), Background = a.IsPale ? PaleIconPlate : Tint(235, 250), HorizontalAlignment = HorizontalAlignment.Center };
+            if (a.Icon != null)
+            {
+                var img = new Image { Source = a.Icon, Width = size * 0.675, Height = size * 0.675 };
+                RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.HighQuality);
+                plate.Child = img;
+            }
+            else plate.Child = new TextBlock { Text = a.Name.Substring(0, 1), FontSize = size * 0.45, Foreground = Brushes.DimGray, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            return plate;
+        }
+
+        FrameworkElement Tile(object item, bool label)
+        {
+            var p = new StackPanel { Width = label ? 132 : 92, Tag = item, Background = Brushes.Transparent };
+            System.Windows.Automation.AutomationProperties.SetName(p, NameOf(item));
+            var folder = item as Folder;
+            if (folder == null) p.Children.Add(Plate((AppEntry)item, 80));
+            else
+            {
+                var mini = new WrapPanel { Width = 66, Height = 66, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+                foreach (var a in FolderApps(folder).Take(9)) { var m = Plate(a, 18); m.Margin = new Thickness(2); mini.Children.Add(m); }
+                p.Children.Add(new Border { Width = 80, Height = 80, CornerRadius = new CornerRadius(20), Background = Tint(110, 255), HorizontalAlignment = HorizontalAlignment.Center, Child = mini });
+            }
+            if (label) p.Children.Add(new TextBlock
+            {
+                Text = NameOf(item), FontSize = 14, TextAlignment = TextAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(4, 8, 4, 0)
+            });
+            return p;
+        }
+
+        IEnumerable<AppEntry> Found(string q)
+        {
+            return ctl.Apps.Where(a => a.Name.IndexOf(q, StringComparison.CurrentCultureIgnoreCase) >= 0)
+                .OrderBy(a => a.Name.StartsWith(q, StringComparison.CurrentCultureIgnoreCase) ? 0 : 1);
+        }
+
+        List<AppEntry> FolderApps(Folder f)
+        {
+            return f.Apps.Select(id => ctl.Apps.FirstOrDefault(a => a.Id == id))
+                .Where(a => a != null && ctl.OnHome(a) && !ctl.Set.Dock.Contains(a.Id)).ToList();
+        }
+
+        // Apps and folders on the pages, in the saved order. Anything without a place goes last.
+        List<object> HomeItems()
+        {
+            var filed = new HashSet<string>(ctl.Set.Folders.SelectMany(f => f.Apps));
+            var items = ctl.Apps.Where(a => ctl.OnHome(a) && !ctl.Set.Dock.Contains(a.Id) && !filed.Contains(a.Id)).Cast<object>()
+                .Concat(ctl.Set.Folders.Where(f => FolderApps(f).Count > 0))
+                .OrderBy(NameOf, StringComparer.CurrentCultureIgnoreCase).ToDictionary(KeyOf);
+            return Layout.Arrange(ctl.Set.Order, items.Keys).Select(k => items[k]).ToList();
+        }
+
+        public void Rebuild()
+        {
+            if (pressed) { rebuildLater = true; return; } // would replace the icon being held
+            double w = pageArea.ActualWidth, h = pageArea.ActualHeight;
+            if (w < 200 || h < 100) return;
+            const double cw = 150, ch = 138;
+            cols = Math.Max(3, Math.Min(8, (int)((w - 80) / cw))); rows = Math.Max(1, (int)((h - 10) / ch));
+            stepX = (w - 80) / cols; stepY = Math.Min(170, (h - 10) / rows);
+            string q = search.Text.Trim();
+            var list = q != "" ? Found(q).Cast<object>().ToList() : HomeItems();
+            int per = cols * rows;
+            pages = Math.Max(1, (list.Count + per - 1) / per);
+            page = Math.Min(page, pages - 1);
+            strip.Children.Clear();
+            for (int i = 0; i < list.Count; i++)
+            {
+                var t = Tile(list[i], true);
+                Put(t, i, false);
+                strip.Children.Add(t);
+            }
+            dockPanel.Children.Clear();
+            foreach (var id in ctl.Set.Dock)
+            {
+                var a = ctl.Apps.FirstOrDefault(x => x.Id == id);
+                if (a != null) dockPanel.Children.Add(Tile(a, false));
+            }
+            if (openFolder != null) FillFolder();
+            GoToPage(false);
+        }
+
+        void Put(FrameworkElement t, int slot, bool animate)
+        {
+            int per = cols * rows, k = slot % per;
+            double x = (slot / per) * pageArea.ActualWidth + 40 + (k % cols) * stepX + (stepX - 132) / 2, y = 14 + (k / cols) * stepY;
+            if (!animate) { Canvas.SetLeft(t, x); Canvas.SetTop(t, y); return; }
+            t.BeginAnimation(Canvas.LeftProperty, new DoubleAnimation(x, TimeSpan.FromMilliseconds(180)));
+            t.BeginAnimation(Canvas.TopProperty, new DoubleAnimation(y, TimeSpan.FromMilliseconds(180)));
+        }
+
+        void GoToPage(bool animate)
+        {
+            double to = -page * pageArea.ActualWidth;
+            if (animate) shift.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(to, TimeSpan.FromMilliseconds(260)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
+            else { shift.BeginAnimation(TranslateTransform.XProperty, null); shift.X = to; }
+            dots.Children.Clear();
+            if (pages > 1) for (int i = 0; i < pages; i++)
+                dots.Children.Add(new Ellipse { Width = 8, Height = 8, Margin = new Thickness(5, 0, 5, 0), Fill = Brushes.White, Opacity = i == page ? 1 : 0.4 });
+        }
+
+        void OpenFolder(Folder f)
+        {
+            overlay.Children.Clear();
+            folderName = new TextBox
+            {
+                Text = f.Name, MaxLength = 40, FontSize = 26, FontWeight = FontWeights.SemiBold, TextAlignment = TextAlignment.Center, Foreground = Brushes.White, CaretBrush = Brushes.White,
+                Background = Brushes.Transparent, BorderThickness = new Thickness(0), MinHeight = 48, VerticalContentAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 0, 10)
+            };
+            System.Windows.Automation.AutomationProperties.SetName(folderName, "Folder name");
+            folderName.KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Enter) { e.Handled = true; root.Focus(); } };
+            folderName.LostKeyboardFocus += delegate { SaveFolderName(); };
+            folderTiles = new WrapPanel { Width = 132 * Math.Max(3, Math.Min(4, FolderApps(f).Count)) };
+            // Panning is done in PointerMoved: built-in touch panning would swallow the hold gesture.
+            folderScroll = new ScrollViewer { Content = folderTiles, MaxHeight = 3 * 138, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, Focusable = false };
+            var stack = new StackPanel();
+            stack.Children.Add(folderName); stack.Children.Add(folderScroll);
+            folderPanel = new Border { Child = stack, CornerRadius = new CornerRadius(34), Background = new SolidColorBrush(Color.FromArgb(235, 62, 66, 78)), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(24, 18, 24, 18) };
+            var panel = folderPanel;
+            panel.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { Press(panel, e); e.Handled = true; };
+            openFolder = f;
+            overlay.Children.Add(panel);
+            overlay.Visibility = Visibility.Visible;
+            FillFolder();
+        }
+
+        void FillFolder()
+        {
+            folderTiles.Children.Clear();
+            foreach (var a in FolderApps(openFolder)) { var t = Tile(a, true); t.Height = 138; folderTiles.Children.Add(t); }
+            if (folderTiles.Children.Count == 0) overlay.Visibility = Visibility.Collapsed;
+        }
+
+        void SaveFolderName()
+        {
+            if (openFolder == null) return;
+            string n = Layout.CleanName(folderName.Text);
+            folderName.Text = n;
+            if (n == openFolder.Name) return;
+            openFolder.Name = n;
+            ctl.Set.Save();
+            Rebuild();
+        }
+
+        // Runs whenever the overlay closes or shows something else.
+        void LeaveFolder() { SaveFolderName(); openFolder = null; folderPanel = null; }
+
+        void ShowMenu(AppEntry a)
+        {
+            LeaveFolder();
+            overlay.Children.Clear();
+            var panel = new StackPanel { Width = 320 };
+            panel.Children.Add(new TextBlock { Text = a.Name, FontSize = 20, FontWeight = FontWeights.SemiBold, Margin = new Thickness(20, 18, 20, 12), TextTrimming = TextTrimming.CharacterEllipsis });
+            panel.Children.Add(MenuRow("Open", delegate { Open(a); }));
+            if (ctl.Set.Dock.Contains(a.Id)) panel.Children.Add(MenuRow("Remove from Dock", delegate { ctl.Set.Dock.Remove(a.Id); }));
+            else if (Layout.DockHasRoom(ctl.Set, ctl.IsInstalled)) panel.Children.Add(MenuRow("Add to Dock", delegate { Layout.PutInDock(ctl.Set, a.Id, null, ctl.IsInstalled); }));
+            if (ctl.OnHome(a)) panel.Children.Add(MenuRow("Hide from home screen", delegate { ctl.Set.Shown.Remove(a.Id); ctl.Set.Hidden.Add(a.Id); ctl.Set.Dock.Remove(a.Id); }));
+            else panel.Children.Add(MenuRow("Show on home screen", delegate { ctl.Set.Hidden.Remove(a.Id); ctl.Set.Shown.Add(a.Id); }));
+            ShowPanel(panel);
+        }
+
+        void ShowPanel(StackPanel panel)
+        {
+            overlay.Children.Add(new Border { Child = panel, CornerRadius = new CornerRadius(22), Background = new SolidColorBrush(Color.FromRgb(44, 46, 54)), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(0, 0, 0, 10) });
+            overlay.Visibility = Visibility.Visible;
+        }
+
+        void ShowPowerMenu()
+        {
+            LeaveFolder();
+            overlay.Children.Clear();
+            var panel = new StackPanel { Width = 320 };
+            panel.Children.Add(new TextBlock { Text = "Power", FontSize = 20, FontWeight = FontWeights.SemiBold, Margin = new Thickness(20, 18, 20, 12) });
+            panel.Children.Add(MenuRow("Sleep", ctl.Sleep));
+            panel.Children.Add(MenuRow("Restart", delegate { Controller.PowerOff("/r /t 0"); }));
+            panel.Children.Add(MenuRow("Shut down", delegate { Controller.PowerOff("/s /hybrid /t 0"); }));
+            ShowPanel(panel);
+        }
+
+        FrameworkElement MenuRow(string text, Action act)
+        {
+            var b = new Border { Height = 54, Background = Brushes.Transparent, BorderBrush = Tint(40, 255), BorderThickness = new Thickness(0, 1, 0, 0) };
+            b.Child = new TextBlock { Text = text, FontSize = 17, Margin = new Thickness(20, 0, 20, 0), VerticalAlignment = VerticalAlignment.Center };
+            b.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; overlay.Visibility = Visibility.Collapsed; act(); ctl.Set.Save(); Rebuild(); };
+            return b;
+        }
+
+        public void Tick()
+        {
+            clock.Text = DateTime.Now.ToShortTimeString();
+            date.Text = DateTime.Now.ToString("dddd, MMMM d");
+            var ps = WF.SystemInformation.PowerStatus;
+            if (ps.BatteryLifePercent <= 1) battery.Text = (int)Math.Round(ps.BatteryLifePercent * 100) + "%";
+            charging.Visibility = battery.Text != "" && ps.PowerLineStatus == WF.PowerLineStatus.Online ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        // Lays everything out ahead of time so the first switch to tablet mode is quick.
+        public void Prepare()
+        {
+            var b = WF.Screen.PrimaryScreen.Bounds;
+            new WindowInteropHelper(this).EnsureHandle();
+            FitTo(b);
+            root.Measure(new Size(Width, Height));
+            root.Arrange(new Rect(0, 0, Width, Height));
+        }
+        public void Present()
+        {
+            var b = WF.Screen.PrimaryScreen.Bounds;
+            Tick();
+            overlay.Visibility = Visibility.Collapsed;
+            if (search.Text != "") search.Text = "";
+            if (!IsVisible) Show();
+            WindowState = WindowState.Normal;
+            FitTo(b);
+            // Brief topmost brings it to the front even when Windows refuses a focus change.
+            Topmost = true; Topmost = false;
+            Native.BringForward(Handle);
+            Activate();
+            root.Focus();
+        }
+
+        public void FitTo(System.Drawing.Rectangle b)
+        {
+            var m = HwndSource.FromHwnd(Handle).CompositionTarget.TransformFromDevice;
+            Left = b.Left * m.M11; Top = b.Top * m.M22; Width = b.Width * m.M11; Height = b.Height * m.M22;
+        }
+    }
+
+    // Round Home button that floats over apps without taking focus. Drag to move, hold for open apps.
+    class FloatButton : Window
+    {
+        readonly Controller ctl;
+        readonly DispatcherTimer hold = new DispatcherTimer();
+        bool down, moved, held; Point grab;
+
+        public FloatButton(Controller c)
+        {
+            ctl = c;
+            Title = "Home button";
+            WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; AllowsTransparency = true; Background = Brushes.Transparent;
+            ShowInTaskbar = false; ShowActivated = false; Topmost = true; Width = 60; Height = 60;
+            Stylus.SetIsPressAndHoldEnabled(this, false);
+            Stylus.SetIsFlicksEnabled(this, false);
+            var g = new Grid { Opacity = 0.75 };
+            g.Children.Add(new Ellipse { Fill = new SolidColorBrush(Color.FromRgb(35, 37, 44)), Stroke = Brushes.White, StrokeThickness = 1.5, Margin = new Thickness(3) });
+            g.Children.Add(new TextBlock { Text = "\uE80F", FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), FontSize = 22, Foreground = Brushes.White, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center });
+            System.Windows.Automation.AutomationProperties.SetName(this, "Home");
+            Content = g;
+            hold.Interval = TimeSpan.FromMilliseconds(550);
+            hold.Tick += delegate { hold.Stop(); if (down && !moved) { held = true; ctl.TaskView(); } };
+            SourceInitialized += delegate
+            {
+                IntPtr h = new WindowInteropHelper(this).Handle;
+                Native.SetWindowLong(h, -20, Native.GetWindowLong(h, -20) | 0x80 | 0x08000000);
+                HwndSource.FromHwnd(h).AddHook(delegate(IntPtr w, int msg, IntPtr wp, IntPtr lp, ref bool handled)
+                {
+                    if (msg == 0x21) { handled = true; return new IntPtr(3); } // MA_NOACTIVATE
+                    return IntPtr.Zero;
+                });
+            };
+            MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { down = true; moved = held = false; grab = e.GetPosition(this); hold.Start(); CaptureMouse(); };
+            MouseMove += delegate(object s, MouseEventArgs e)
+            {
+                if (!down || held) return;
+                var p = e.GetPosition(this);
+                if (!moved && Math.Abs(p.X - grab.X) + Math.Abs(p.Y - grab.Y) < 12) return;
+                moved = true; hold.Stop();
+                Left += p.X - grab.X; Top += p.Y - grab.Y;
+            };
+            MouseLeftButtonUp += delegate
+            {
+                if (!down) return;
+                bool tap = !moved && !held, drag = moved;
+                down = false; hold.Stop(); ReleaseMouseCapture();
+                if (drag) { ctl.Set.FloatY = Math.Max(0.05, Math.Min(0.9, Top / SystemParameters.PrimaryScreenHeight)); ctl.Set.Save(); Place(); }
+                else if (tap) ctl.GoHome();
+            };
+            LostMouseCapture += delegate { down = false; hold.Stop(); };
+            Closing += delegate(object s, System.ComponentModel.CancelEventArgs e) { e.Cancel = !ctl.Exiting; };
+        }
+
+        public void Place()
+        {
+            Left = SystemParameters.PrimaryScreenWidth - Width - 8;
+            Top = SystemParameters.PrimaryScreenHeight * ctl.Set.FloatY;
+        }
+    }
+
+    // Invisible strip along the top edge in the right corner. Pulling down from it opens the
+    // Windows control panel. A plain tap goes to whatever is underneath, such as a Close button.
+    // Fingers land well below the edge, so the strip is taller than it looks necessary. In apps
+    // it therefore steps aside for a real mouse, which needs the window buttons and tabs there.
+    class CornerStrip : Window
+    {
+        readonly Controller ctl;
+        readonly DispatcherTimer back = new DispatcherTimer(), aside = new DispatcherTimer();
+        bool down, overHome; Point start; TouchDevice finger;
+        Native.POINT mouseAt; DateTime mouseMoved;
+
+        public CornerStrip(Controller c)
+        {
+            ctl = c;
+            Title = "Control panel corner";
+            WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; AllowsTransparency = true;
+            Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)); // fully clear windows get no touches
+            ShowInTaskbar = false; ShowActivated = false; Topmost = true; Width = 240; Height = 32;
+            Stylus.SetIsPressAndHoldEnabled(this, false);
+            Stylus.SetIsFlicksEnabled(this, false);
+            Stylus.SetIsTapFeedbackEnabled(this, false);
+            back.Interval = TimeSpan.FromMilliseconds(250);
+            back.Tick += delegate { back.Stop(); Native.GetCursorPos(out mouseAt); ctl.UpdateButton(); };
+            aside.Interval = TimeSpan.FromMilliseconds(200);
+            aside.Tick += delegate
+            {
+                Native.POINT p; Native.GetCursorPos(out p);
+                if (p.x != mouseAt.x || p.y != mouseAt.y) { mouseAt = p; mouseMoved = DateTime.Now; }
+                if ((DateTime.Now - mouseMoved).TotalSeconds < 1) return;
+                aside.Stop(); ctl.UpdateButton();
+            };
+            SourceInitialized += delegate
+            {
+                IntPtr h = new WindowInteropHelper(this).Handle;
+                Native.SetWindowLong(h, -20, Native.GetWindowLong(h, -20) | 0x80 | 0x08000000);
+                HwndSource.FromHwnd(h).AddHook(delegate(IntPtr w, int msg, IntPtr wp, IntPtr lp, ref bool handled)
+                {
+                    if (msg == 0x21) { handled = true; return new IntPtr(3); } // MA_NOACTIVATE
+                    return IntPtr.Zero;
+                });
+            };
+            // Fingers. Marking these handled stops WPF from repeating them as mouse events.
+            TouchDown += delegate(object s, TouchEventArgs e)
+            {
+                e.Handled = true;
+                if (down) return;
+                finger = e.TouchDevice; CaptureTouch(finger);
+                Begin(e.GetTouchPoint(this).Position);
+            };
+            TouchMove += delegate(object s, TouchEventArgs e) { e.Handled = true; if (e.TouchDevice == finger) Move(e.GetTouchPoint(this).Position); };
+            TouchUp += delegate(object s, TouchEventArgs e) { e.Handled = true; if (e.TouchDevice == finger) { End(e.GetTouchPoint(this).Position); finger = null; } };
+            LostTouchCapture += delegate(object s, TouchEventArgs e) { if (e.TouchDevice == finger) { down = false; finger = null; } };
+            // Mouse and pen.
+            MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { if (down) return; CaptureMouse(); Begin(e.GetPosition(this)); };
+            MouseMove += delegate(object s, MouseEventArgs e)
+            {
+                if (down) { if (finger == null) Move(e.GetPosition(this)); return; }
+                if (overHome || e.StylusDevice != null) return;
+                Native.POINT p; Native.GetCursorPos(out p);
+                if (p.x == mouseAt.x && p.y == mouseAt.y) return; // the strip appeared under a resting mouse
+                mouseAt = p; mouseMoved = DateTime.Now;
+                aside.Start(); Hide();
+            };
+            MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { if (finger == null) { End(e.GetPosition(this)); ReleaseMouseCapture(); } };
+            LostMouseCapture += delegate { if (finger == null) down = false; };
+            Closing += delegate(object s, System.ComponentModel.CancelEventArgs e) { e.Cancel = !ctl.Exiting; };
+        }
+
+        void Begin(Point p)
+        {
+            down = true; start = p;
+        }
+
+        void Move(Point p)
+        {
+            if (!down || !IsPull(p.X - start.X, p.Y - start.Y)) return;
+            down = false;
+            ctl.OpenControlPanel();
+        }
+
+        void End(Point p)
+        {
+            Move(p); // a quick flick can end before any move is reported
+            if (!down) return;
+            down = false;
+            double dx = p.X - start.X, dy = p.Y - start.Y;
+            if (Math.Abs(dx) + Math.Abs(dy) > 12 || overHome) return;
+            var at = PointToScreen(start);
+            // Out of the way until the click has landed. Later, because this touch is not finished yet.
+            Dispatcher.BeginInvoke(new Action(delegate { back.Start(); Hide(); Native.ClickAt((int)at.X, (int)at.Y); }));
+        }
+
+        // Straight down or slanting, because a pull from a corner often drifts sideways.
+        public static bool IsPull(double dx, double dy) { return dy >= 24 && dy * 2 > Math.Abs(dx); }
+
+        // The home screen has nothing above its buttons, so there the strip can be taller.
+        public void Update(bool show, bool home)
+        {
+            if (down || back.IsEnabled) return;
+            if (home) aside.Stop(); else if (aside.IsEnabled) return;
+            overHome = home;
+            double h = home ? 40 : 32;
+            if (Height != h) Height = h;
+            Left = SystemParameters.PrimaryScreenWidth - Width; Top = 0;
+            if (show && !IsVisible) Show(); else if (!show && IsVisible) Hide();
+        }
+    }
+
+    // Finds the Start button on the taskbar and follows it, because it moves when apps open and
+    // close. Asking the taskbar can be slow, so that happens on a separate thread.
+    class StartButtonFinder
+    {
+        readonly Action<Rect> found;
+        readonly Dispatcher ui = Dispatcher.CurrentDispatcher;
+        volatile bool on;
+
+        public StartButtonFinder(Action<Rect> onFound)
+        {
+            found = onFound;
+            var th = new Thread(Loop) { IsBackground = true };
+            th.SetApartmentState(ApartmentState.MTA); th.Start();
+        }
+
+        public bool On { get { return on; } set { on = value; } }
+
+        void Loop()
+        {
+            System.Windows.Automation.AutomationElement b = null;
+            Rect last = Rect.Empty;
+            while (true)
+            {
+                Thread.Sleep(on ? 200 : 100);
+                if (!on) { last = Rect.Empty; continue; }
+                Rect r = Rect.Empty;
+                try
+                {
+                    if (b == null)
+                    {
+                        IntPtr bar = Native.FindWindow("Shell_TrayWnd", null);
+                        if (bar != IntPtr.Zero) b = System.Windows.Automation.AutomationElement.FromHandle(bar).FindFirst(System.Windows.Automation.TreeScope.Descendants,
+                            new System.Windows.Automation.PropertyCondition(System.Windows.Automation.AutomationElement.AutomationIdProperty, "StartButton"));
+                    }
+                    if (b != null) r = b.Current.BoundingRectangle;
+                }
+                catch { b = null; } // for example while the taskbar restarts
+                if (r.IsEmpty) b = null;
+                if (r == last) continue;
+                last = r;
+                ui.BeginInvoke(new Action(delegate { found(r); }));
+            }
+        }
+    }
+
+    // Invisible button on top of the taskbar's Start button, so that Start never opens. A right
+    // click or a long press still opens the menu that the Start button has.
+    class StartCover : Window
+    {
+        readonly Controller ctl;
+        Rect place = Rect.Empty; // in screen pixels
+        TouchDevice finger; DateTime since; bool down;
+
+        public StartCover(Controller c)
+        {
+            ctl = c;
+            Title = "Tablet Home Start button";
+            WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; AllowsTransparency = true;
+            Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0));
+            ShowInTaskbar = false; ShowActivated = false; Topmost = true; Width = 1; Height = 1;
+            System.Windows.Automation.AutomationProperties.SetName(this, "Tablet Home");
+            Stylus.SetIsPressAndHoldEnabled(this, false);
+            Stylus.SetIsFlicksEnabled(this, false);
+            Stylus.SetIsTapFeedbackEnabled(this, false);
+            SourceInitialized += delegate
+            {
+                IntPtr h = new WindowInteropHelper(this).Handle;
+                Native.SetWindowLong(h, -20, Native.GetWindowLong(h, -20) | 0x80 | 0x08000000);
+                HwndSource.FromHwnd(h).AddHook(delegate(IntPtr w, int msg, IntPtr wp, IntPtr lp, ref bool handled)
+                {
+                    if (msg == 0x21) { handled = true; return new IntPtr(3); } // MA_NOACTIVATE
+                    return IntPtr.Zero;
+                });
+            };
+            TouchDown += delegate(object s, TouchEventArgs e) { e.Handled = true; if (finger != null) return; finger = e.TouchDevice; CaptureTouch(finger); down = true; since = DateTime.Now; };
+            TouchMove += delegate(object s, TouchEventArgs e) { e.Handled = true; };
+            TouchUp += delegate(object s, TouchEventArgs e) { e.Handled = true; if (e.TouchDevice != finger) return; bool was = down; finger = null; down = false; if (was) Done(e.GetTouchPoint(this).Position); };
+            LostTouchCapture += delegate(object s, TouchEventArgs e) { if (e.TouchDevice == finger) { finger = null; down = false; } };
+            MouseLeftButtonDown += delegate { if (finger != null) return; down = true; since = DateTime.Now; CaptureMouse(); };
+            MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { if (finger != null) return; bool was = down; down = false; ReleaseMouseCapture(); if (was) Done(e.GetPosition(this)); };
+            LostMouseCapture += delegate { if (finger == null) down = false; };
+            MouseRightButtonUp += delegate { ctl.Shortcut(Controller.KeyStartMenuTools); };
+            Closing += delegate(object s, System.ComponentModel.CancelEventArgs e) { e.Cancel = !ctl.Exiting; };
+        }
+
+        void Done(Point p)
+        {
+            if (p.X < 0 || p.Y < 0 || p.X > ActualWidth || p.Y > ActualHeight) return; // moved off it to cancel
+            if ((DateTime.Now - since).TotalMilliseconds > 600) ctl.Shortcut(Controller.KeyStartMenuTools); else ctl.StartTapped();
+        }
+
+        public void MoveTo(Rect r) { place = r; }
+
+        public void Update(bool show)
+        {
+            var screen = WF.Screen.PrimaryScreen.Bounds;
+            // A taskbar that hides itself moves off the screen, and the button goes with it.
+            show = show && !place.IsEmpty && place.Width > 4 && place.Top < screen.Bottom - 8 && place.Bottom > screen.Top + 8;
+            if (!show) { if (IsVisible && !down) Hide(); return; }
+            if (!IsVisible) Show();
+            // The taskbar comes to the top when it is used, so go above it again each time.
+            Native.SetWindowPos(new WindowInteropHelper(this).Handle, new IntPtr(-1), (int)place.X, (int)place.Y, (int)place.Width, (int)place.Height, 0x10);
+        }
+    }
+
+    // Keeps Windows' control panel at the top of the screen while it is open. Windows always opens
+    // it at the bottom of a tall window and cuts away the empty part above, so moving that window
+    // up by the empty part puts the panel at the top. If Windows changes this, nothing moves.
+    class PanelToTop
+    {
+        public const string ClassName = "ControlCenterWindow";
+        readonly DispatcherTimer t = new DispatcherTimer(DispatcherPriority.Render);
+        IntPtr panel; DateTime opened;
+
+        public PanelToTop()
+        {
+            t.Interval = TimeSpan.FromMilliseconds(15);
+            t.Tick += delegate { Step(); };
+        }
+
+        public void Follow(IntPtr h) { panel = h; opened = DateTime.Now; t.Start(); Step(); }
+        public void Stop() { t.Stop(); }
+
+        void Step()
+        {
+            if (!Native.IsWindowVisible(panel))
+            {
+                if (!Native.IsWindow(panel) || (DateTime.Now - opened).TotalSeconds > 1) t.Stop();
+                return;
+            }
+            Native.RECT shape, r;
+            if (Native.GetWindowRgnBox(panel, out shape) == 0 || !Native.GetWindowRect(panel, out r)) return;
+            int top = WF.Screen.PrimaryScreen.Bounds.Top - shape.top;
+            if (r.top != top && !Native.SetWindowPos(panel, IntPtr.Zero, r.left, top, 0, 0, 0x15)) t.Stop(); // no resize, reorder or activation
+        }
+    }
+
+    class Controller
+    {
+        // Admin tools stay off the home screen by default. Search still finds them.
+        static readonly Regex Clutter = new Regex(@"Administrative|\.msc$|AutoGenerated|odbcad32|PowerShell|cmd\.exe|regedit|msconfig|msinfo32|MdSched|RecoveryDrive|dfrgui|cleanmgr|iscsicpl|charmap|psr\.exe|osk\.exe|magnify|narrator|voiceaccess|LiveCaptions|RunDialog|DATABASECOMPARE|SPREADSHEETCOMPARE|SETLANG|msoev|MediaPlayer32|WebExperienceHost|WindowsBackup|XboxGamingOverlay|GetHelp|RealtekAudio|PCHealthCheck|ClickToDo|uninstall", RegexOptions.IgnoreCase);
+        static readonly string[] DefaultDock = { "MSEdge", "Microsoft.Windows.Explorer", "Microsoft.Office.OUTLOOK.EXE.15", "Microsoft.Office.WINWORD.EXE.15", "Microsoft.Windows.Photos_8wekyb3d8bbwe!App", "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel" };
+
+        public readonly Settings Set;
+        readonly string iconDir;
+        public List<AppEntry> Apps = new List<AppEntry>();
+        public bool Exiting;
+        readonly HomeWindow home;
+        readonly FloatButton button;
+        readonly CornerStrip corner;
+        readonly WinKeyWatcher winKey;
+        readonly StartCover cover;
+        readonly StartButtonFinder finder;
+        IntPtr lastApp; // the app used most recently, to return to
+        readonly PanelToTop panelToTop = new PanelToTop();
+        readonly SingleTap tap;
+        readonly Maximizer max = new Maximizer();
+        readonly Dictionary<string, IntPtr> running = new Dictionary<string, IntPtr>();
+        readonly WF.NotifyIcon tray = new WF.NotifyIcon();
+        readonly Native.WinEventProc proc;
+        readonly List<IntPtr> hooks = new List<IntPtr>();
+        readonly HwndSource messages;
+        readonly string startupLink = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "TabletHome.lnk");
+        bool active, lastSlate, loading;
+        int slateStable;
+        // Launches still waiting for their window, with the time each one expires.
+        readonly Dictionary<string, DateTime> pending = new Dictionary<string, DateTime>();
+
+        public Controller(string dir)
+        {
+            Set = new Settings(System.IO.Path.Combine(dir, "settings.txt"));
+            iconDir = System.IO.Path.Combine(dir, "icons");
+            tap = new SingleTap(System.IO.Path.Combine(dir, "restore-double-click.flag"));
+            home = new HomeWindow(this);
+            button = new FloatButton(this);
+            corner = new CornerStrip(this);
+            cover = new StartCover(this);
+            finder = new StartButtonFinder(delegate(Rect r) { cover.MoveTo(r); UpdateButton(); });
+            winKey = new WinKeyWatcher(delegate { if (active) HomeOrBack(); });
+            max.NewWindow += delegate(IntPtr h)
+            {
+                // With several launches outstanding there is no telling whose window this is.
+                foreach (var k in pending.Where(x => x.Value < DateTime.Now).Select(x => x.Key).ToList()) pending.Remove(k);
+                if (pending.Count == 1) running[pending.Keys.First()] = h;
+                pending.Clear();
+            };
+
+            var p = new HwndSourceParameters("TabletHomeMessages") { Width = 0, Height = 0, WindowStyle = unchecked((int)0x80000000) };
+            messages = new HwndSource(p);
+            messages.AddHook(OnMessage);
+
+            proc = OnWinEvent;
+            hooks.Add(Native.SetWinEventHook(3, 3, IntPtr.Zero, proc, 0, 0, 2));           // foreground
+            hooks.Add(Native.SetWinEventHook(0x8002, 0x8002, IntPtr.Zero, proc, 0, 0, 2)); // shown
+            hooks.Add(Native.SetWinEventHook(0x8018, 0x8018, IntPtr.Zero, proc, 0, 0, 2)); // uncloaked (Store apps)
+
+            BuildTray();
+            lastSlate = IsDetached();
+            LoadApps();
+            var t = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
+            t.Tick += delegate { Poll(); };
+            t.Start();
+            Microsoft.Win32.SystemEvents.DisplaySettingsChanged += delegate
+            {
+                home.Dispatcher.BeginInvoke(new Action(delegate { if (active) { if (home.IsVisible) home.FitTo(WF.Screen.PrimaryScreen.Bounds); button.Place(); } }));
+            };
+            home.Prepare();
+            Apply();
+        }
+
+        // Windows reports 0 here when the keyboard is detached or folded behind the screen.
+        static bool IsDetached() { return Native.GetSystemMetrics(0x2003) == 0; }
+
+        void Poll()
+        {
+            bool now = IsDetached();
+            if (now != lastSlate) { if (++slateStable >= 2) { lastSlate = now; slateStable = 0; Apply(); } }
+            else slateStable = 0;
+            if (active) { if (home.IsVisible) home.Tick(); max.Consider(Native.GetForegroundWindow()); UpdateButton(); }
+        }
+
+        void Apply()
+        {
+            bool want = Set.Mode == Mode.Tablet || (Set.Mode == Mode.Auto && lastSlate);
+            foreach (WF.ToolStripItem i in tray.ContextMenuStrip.Items)
+                if (i.Tag is Mode) ((WF.ToolStripMenuItem)i).Checked = (Mode)i.Tag == Set.Mode;
+            tray.Text = want ? "Tablet Home: tablet mode" : "Tablet Home: desktop mode";
+            if (want == active) return;
+            active = want;
+            winKey.Set(active && Set.WinKey); finder.On = active && Set.WinKey;
+            if (want)
+            {
+                tap.Request(true);
+                max.Enter();
+                button.Place();
+                home.RefreshWallpaper();
+                LoadApps();
+                // Let the maximizing settle so the home screen ends up in front.
+                var d = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
+                d.Tick += delegate { d.Stop(); if (active) GoHome(); };
+                d.Start();
+            }
+            else
+            {
+                home.Hide(); button.Hide(); corner.Hide(); cover.Hide(); panelToTop.Stop();
+                max.Leave();
+                tap.Request(false);
+                running.Clear(); pending.Clear();
+            }
+        }
+
+        public void SetMode(Mode m) { Set.Mode = m; Set.Save(); Apply(); }
+
+        void OnWinEvent(IntPtr hook, uint ev, IntPtr hwnd, int obj, int child, uint thread, uint time)
+        {
+            if (!active || hwnd == IntPtr.Zero || obj != 0) return;
+            // An existing window came forward, so the last launch is not going to create one.
+            if (ev == 3 && max.Knows(hwnd) && Maximizer.IsAppWindow(hwnd)) pending.Clear();
+            if (Native.ClassOf(hwnd) == PanelToTop.ClassName) panelToTop.Follow(hwnd);
+            max.Consider(hwnd);
+            if (ev == 3) NoteApp(hwnd);
+            if (Set.WinKey && ev != 0x8002 && !winKey.StartWanted && IsStartMenu(hwnd)) { TakeOver(hwnd); return; }
+            if (ev == 3) UpdateButton();
+        }
+
+        public void UpdateButton()
+        {
+            IntPtr front = Native.GetForegroundWindow();
+            bool overHome = home.IsVisible && front == home.Handle;
+            bool show = active && !overHome;
+            corner.Update(active, overHome);
+            if (panelOverHome)
+            {
+                if (!home.IsVisible || Maximizer.IsAppWindow(front)) panelOverHome = false; // moved on to an app
+                else if (show && (front == IntPtr.Zero || WindowsPanels.Contains(Native.ClassOf(front)))) show = false;
+            }
+            cover.Update(show && Set.WinKey && !panelOverHome && !FillsScreen(front));
+            if (show && !button.IsVisible) button.Show();
+            else if (!show && button.IsVisible) button.Hide();
+        }
+
+        // Videos and games in full screen hide the taskbar; maximized apps end above it.
+        static bool FillsScreen(IntPtr h)
+        {
+            string c = Native.ClassOf(h);
+            if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Windows.UI.Core.CoreWindow") return false; // desktop, taskbar, Start
+            Native.RECT r; var b = WF.Screen.PrimaryScreen.Bounds;
+            return Native.GetWindowRect(h, out r) && r.left <= b.Left && r.top <= b.Top && r.right >= b.Right && r.bottom >= b.Bottom;
+        }
+
+        IntPtr OnMessage(IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled)
+        {
+            if (msg == Program.CommandMessage)
+            {
+                int c = w.ToInt32();
+                if (c == 9) home.Dispatcher.BeginInvoke(new Action(Exit)); else if (c >= 0 && c <= 2) SetMode((Mode)c);
+                handled = true;
+            }
+            return IntPtr.Zero;
+        }
+
+        public bool IsInstalled(string id) { return Apps.Any(a => a.Id == id); }
+        public bool OnHome(AppEntry a) { return Set.Shown.Contains(a.Id) || (!Set.Hidden.Contains(a.Id) && !Clutter.IsMatch(a.Id)); }
+
+        void LoadApps()
+        {
+            if (loading) return;
+            loading = true;
+            var old = Apps.ToDictionary(a => a.Id, a => a.Icon);
+            var th = new Thread(delegate()
+            {
+                var list = new List<AppEntry>();
+                bool complete = false;
+                try
+                {
+                    dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                    var seen = new HashSet<string>();
+                    foreach (dynamic it in shell.NameSpace("shell:AppsFolder").Items())
+                    {
+                        string id, name;
+                        try { id = it.Path; name = it.Name; } catch { continue; } // e.g. being uninstalled right now
+                        if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(id) || !seen.Add(id) || id.StartsWith("http")) continue;
+                        ImageSource icon;
+                        if (!old.TryGetValue(id, out icon) || icon == null) icon = CachedIcon(id);
+                        list.Add(new AppEntry { Id = id, Name = name, Icon = icon });
+                    }
+                    complete = true;
+                }
+                catch { }
+                list = list.OrderBy(a => a.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+                if (!complete || list.Count == 0)
+                {
+                    // Keep the previous list; the next switch to tablet mode tries again.
+                    home.Dispatcher.BeginInvoke(new Action(delegate { loading = false; }));
+                    return;
+                }
+                List<AppEntry> missing;
+                try { missing = Publish(list); }
+                catch
+                {
+                    home.Dispatcher.BeginInvoke(new Action(delegate { loading = false; }));
+                    return;
+                }
+                // Fetch missing icons in small groups so tiles fill in as they arrive.
+                int n = 0;
+                foreach (var a in missing)
+                {
+                    try { a.Icon = Native.LoadIcon(a.Id, 128); } catch { continue; }
+                    SaveIcon(a);
+                    if (++n % 10 == 0) home.Dispatcher.BeginInvoke(new Action(home.Rebuild));
+                }
+                home.Dispatcher.BeginInvoke(new Action(delegate { loading = false; if (n > 0) home.Rebuild(); }));
+            });
+            th.SetApartmentState(ApartmentState.STA); th.IsBackground = true; th.Priority = ThreadPriority.BelowNormal; th.Start();
+        }
+
+        // Shows the list and returns the apps still needing icons, most visible first.
+        // Runs on the UI thread because the dock and hidden lists belong to it.
+        List<AppEntry> Publish(List<AppEntry> list)
+        {
+            return (List<AppEntry>)home.Dispatcher.Invoke(new Func<List<AppEntry>>(delegate
+            {
+                Apps = list;
+                if (Set.FirstRun) { Set.FirstRun = false; Set.Dock = DefaultDock.Where(d => list.Any(a => a.Id == d)).ToList(); Set.Save(); }
+                home.Rebuild();
+                return list.Where(x => x.Icon == null).OrderBy(x => Set.Dock.Contains(x.Id) ? 0 : OnHome(x) ? 1 : 2).ToList();
+            }));
+        }
+
+        string IconPath(string id)
+        {
+            using (var md5 = System.Security.Cryptography.MD5.Create())
+                return System.IO.Path.Combine(iconDir, BitConverter.ToString(md5.ComputeHash(Encoding.UTF8.GetBytes(id))).Replace("-", "") + ".png");
+        }
+
+        ImageSource CachedIcon(string id)
+        {
+            try
+            {
+                string p = IconPath(id);
+                if (!File.Exists(p)) return null;
+                var b = new BitmapImage();
+                b.BeginInit(); b.CacheOption = BitmapCacheOption.OnLoad; b.UriSource = new Uri(p); b.EndInit(); b.Freeze();
+                return b;
+            }
+            catch { return null; }
+        }
+
+        void SaveIcon(AppEntry a)
+        {
+            var src = a.Icon as BitmapSource;
+            if (src == null) return;
+            try
+            {
+                Directory.CreateDirectory(iconDir);
+                var enc = new PngBitmapEncoder(); enc.Frames.Add(BitmapFrame.Create(src));
+                using (var f = File.Create(IconPath(a.Id))) enc.Save(f);
+            }
+            catch { }
+        }
+        public void Launch(AppEntry a)
+        {
+            IntPtr h;
+            if (running.TryGetValue(a.Id, out h))
+            {
+                if (Maximizer.IsAppWindow(h)) // also rejects cloaked leftovers of closed Store apps
+                {
+                    if (Native.IsIconic(h)) Native.ShowWindowAsync(h, 9);
+                    Native.SetForegroundWindow(h);
+                    return;
+                }
+                running.Remove(a.Id);
+                max.Forget(h);
+            }
+            pending[a.Id] = DateTime.Now.AddSeconds(10);
+            Native.AllowSetForegroundWindow(-1);
+            Run("shell:AppsFolder\\" + a.Id);
+        }
+
+        static void Run(string target)
+        {
+            try { System.Diagnostics.Process.Start("explorer.exe", "\"" + target + "\""); } catch { }
+        }
+
+        public void GoHome() { NoteApp(Native.GetForegroundWindow()); home.Present(); UpdateButton(); }
+
+        // Store apps can still be hidden when they come forward, so this is also asked later on.
+        void NoteApp(IntPtr h) { if (Maximizer.IsAppWindow(h)) lastApp = h; }
+
+        // The Win key opens the home screen, and goes back to the last app when it is open already.
+        void HomeOrBack()
+        {
+            if (!home.IsVisible || Native.GetForegroundWindow() != home.Handle) { GoHome(); return; }
+            IntPtr to = IsOpen(lastApp) ? lastApp : IntPtr.Zero;
+            if (to == IntPtr.Zero) Native.EnumWindows(delegate(IntPtr h, IntPtr l) { if (!IsOpen(h)) return true; to = h; return false; }, IntPtr.Zero); // front to back
+            if (to != IntPtr.Zero) { Native.BringForward(to); return; }
+            home.Hide(); // nothing to go back to but the desktop
+            UpdateButton();
+        }
+
+        static bool IsOpen(IntPtr h) { return Maximizer.IsAppWindow(h) && !Native.IsIconic(h); }
+
+        public void StartTapped()
+        {
+            // Start or Search opened some other way would stay on top of the home screen.
+            if (Native.ClassOf(Native.GetForegroundWindow()) == "Windows.UI.Core.CoreWindow") Native.Press(0x1B);
+            HomeOrBack();
+        }
+
+        // Start shows itself before it takes the keyboard, so one try is not enough: keep the home
+        // screen in front until Start has closed.
+        void TakeOver(IntPtr start)
+        {
+            if (takeOver != null) return;
+            GoHome();
+            int n = 0, escAt = 0;
+            takeOver = new DispatcherTimer(DispatcherPriority.Send) { Interval = TimeSpan.FromMilliseconds(30) };
+            takeOver.Tick += delegate
+            {
+                bool front = Native.GetForegroundWindow() == home.Handle, open = IsStartMenu(start);
+                if (active && ++n < 50 && (open || !front))
+                {
+                    if (!front && !open) home.Present();
+                    // Esc is what closes Start; coming forward does not. Only once Start has the keyboard.
+                    else if (open && n >= escAt && Native.ClassOf(Native.GetForegroundWindow()) == "Windows.UI.Core.CoreWindow") { escAt = n + 8; Native.Press(0x1B); }
+                    return;
+                }
+                takeOver.Stop(); takeOver = null;
+                UpdateButton();
+            };
+            takeOver.Start();
+        }
+        DispatcherTimer takeOver;
+
+        // The Start button cannot be reassigned, so the home screen takes over once Start appears.
+        // Its window always exists; it is only "cloaked" while closed. Titles depend on the language.
+        static bool IsStartMenu(IntPtr h)
+        {
+            if (Native.ClassOf(h) != "Windows.UI.Core.CoreWindow") return false;
+            int cloaked;
+            if (Native.DwmGetWindowAttribute(h, 14, out cloaked, 4) != 0 || cloaked != 0) return false;
+            uint pid; Native.GetWindowThreadProcessId(h, out pid);
+            try { using (var p = System.Diagnostics.Process.GetProcessById((int)pid)) return p.ProcessName == "StartMenuExperienceHost"; } catch { return false; }
+        }
+
+        public void Sleep()
+        {
+            // After a moment, so letting go of the button does not wake the screen again.
+            var d = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(700) };
+            d.Tick += delegate
+            {
+                d.Stop();
+                if (Native.SleepsWithScreen()) Native.PostMessage(home.Handle, 0x112, new IntPtr(0xF170), new IntPtr(2)); // screen off
+                else WF.Application.SetSuspendState(WF.PowerState.Suspend, false, false);
+            };
+            d.Start();
+        }
+
+        // Without /f, so apps can still ask about unsaved work.
+        public static void PowerOff(string args)
+        {
+            try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("shutdown.exe", args) { UseShellExecute = false, CreateNoWindow = true }); } catch { }
+        }
+        public void TaskView() { Shortcut(KeyTaskView); }
+
+        // The shortcut would close the panel if it is open already.
+        public void OpenControlPanel() { if (Native.ClassOf(Native.GetForegroundWindow()) != PanelToTop.ClassName) Shortcut(KeyQuickSettings); }
+
+        // Windows' own panels, opened with their Win shortcuts. The matching links and shell
+        // commands open the wrong window or an error on this version of Windows.
+        public const byte KeyQuickSettings = 0x41, KeyNotifications = 0x4E, KeySearch = 0x53, KeyWidgets = 0x57, KeyTaskView = 0x09, KeyStartMenuTools = 0x58;
+        static readonly HashSet<string> WindowsPanels = new HashSet<string> { "ControlCenterWindow", "Windows.UI.Core.CoreWindow", "WindowsDashboard", "XamlExplorerHostIslandWindow" };
+        bool panelOverHome; // a panel was opened from the home screen, which is still behind it
+
+        public void Shortcut(byte key)
+        {
+            panelOverHome = home.IsVisible && Native.GetForegroundWindow() == home.Handle;
+            Native.WinShortcut(key);
+        }
+
+        public void ShowDesktop()
+        {
+            home.Hide();
+            try { dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application")); shell.MinimizeAll(); } catch { }
+            UpdateButton();
+        }
+
+        void BuildTray()
+        {
+            var m = new WF.ContextMenuStrip();
+            AddMode(m, "Automatic (follow the keyboard)", Mode.Auto);
+            AddMode(m, "Always tablet", Mode.Tablet);
+            AddMode(m, "Always desktop", Mode.Desktop);
+            m.Items.Add(new WF.ToolStripSeparator());
+            var start = new WF.ToolStripMenuItem("Start with Windows") { Checked = File.Exists(startupLink) };
+            start.Click += delegate { ToggleStartup(); start.Checked = File.Exists(startupLink); };
+            m.Items.Add(start);
+            var key = new WF.ToolStripMenuItem("Windows key and Start open Tablet Home") { Checked = Set.WinKey };
+            key.Click += delegate { Set.WinKey = key.Checked = !Set.WinKey; Set.Save(); winKey.Set(active && Set.WinKey); finder.On = active && Set.WinKey; UpdateButton(); };
+            m.Items.Add(key);
+            m.Items.Add("Sort home screen A to Z", null, delegate { Set.Order.Clear(); Set.Save(); home.Rebuild(); });
+            m.Items.Add("Exit", null, delegate { Exit(); });
+            tray.ContextMenuStrip = m;
+            tray.Icon = System.Drawing.Icon.ExtractAssociatedIcon(System.Reflection.Assembly.GetExecutingAssembly().Location);
+            tray.Visible = true;
+        }
+
+        void AddMode(WF.ContextMenuStrip m, string text, Mode mode)
+        {
+            var i = new WF.ToolStripMenuItem(text) { Tag = mode };
+            i.Click += delegate { SetMode(mode); };
+            m.Items.Add(i);
+        }
+
+        void ToggleStartup()
+        {
+            try
+            {
+                if (File.Exists(startupLink)) { File.Delete(startupLink); return; }
+                dynamic sh = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+                dynamic lnk = sh.CreateShortcut(startupLink);
+                lnk.TargetPath = System.Reflection.Assembly.GetExecutingAssembly().Location;
+                lnk.Save();
+            }
+            catch (Exception e) { MessageBox.Show(e.Message, "Tablet Home"); }
+        }
+
+        public void Exit()
+        {
+            if (Exiting) return;
+            if (active) { active = false; max.Leave(); }
+            tap.Finish();
+            Exiting = true;
+            winKey.Set(false);
+            foreach (var h in hooks) Native.UnhookWinEvent(h);
+            tray.Visible = false; tray.Dispose();
+            Application.Current.Shutdown();
+        }
+    }
+
+    static class Program
+    {
+        public static int CommandMessage;
+
+        // Optional commands for a running copy: /auto /tablet /desktop /exit
+        [STAThread]
+        static void Main(string[] args)
+        {
+            CommandMessage = Native.RegisterWindowMessage("TabletHome.Command");
+            bool first;
+            using (new Mutex(true, "TabletHome.SingleInstance", out first))
+            {
+                string a = args.Length > 0 ? args[0].TrimStart('/', '-').ToLowerInvariant() : "";
+                if (!first)
+                {
+                    int c = a == "auto" ? 0 : a == "tablet" ? 1 : a == "desktop" ? 2 : a == "exit" ? 9 : -1;
+                    if (c >= 0) Native.PostMessage(new IntPtr(0xffff), CommandMessage, new IntPtr(c), IntPtr.Zero);
+                    return;
+                }
+                if (a == "exit") return;
+                string dir = System.IO.Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location);
+                var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+                Controller ctl = null;
+                app.DispatcherUnhandledException += delegate(object s, DispatcherUnhandledExceptionEventArgs e)
+                {
+                    try { File.AppendAllText(System.IO.Path.Combine(dir, "error.log"), DateTime.Now + " " + e.Exception + "\r\n"); } catch { }
+                    e.Handled = true;
+                };
+                app.Startup += delegate
+                {
+                    try { ctl = new Controller(dir); }
+                    catch (Exception e)
+                    {
+                        MessageBox.Show("Tablet Home could not start.\n\n" + e.Message, "Tablet Home");
+                        Environment.Exit(1); // windows may be half built, so skip the normal shutdown
+                    }
+                };
+                app.SessionEnding += delegate { if (ctl != null) ctl.Exit(); };
+                app.Run();
+            }
+        }
+    }
+}

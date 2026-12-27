@@ -1,0 +1,136 @@
+# Tablet Home: more like an iPad
+
+## Status & cold-start
+**Approval: APPROVED 2026-12-26**
+**Authored at: 2026-12-26, no Git** (`TabletHome.cs`, 52,403 bytes, saved 1:13:02 PM)
+Approval hold: p2. On 2026-12-26 the operator asked for folders ("place items inside
+each other to create a folder"), which releases p4 and p3, which it needs. They are
+built together before p2; `tests.cs` and `test.ps1` move from p2 to p3.
+Current: p1, p3 and p4 built and checked with a mouse; no Git, so changed files: `TabletHome.cs`, `tests.cs`, `test.ps1`
+Read: `plans/tablet-home-ipad-p2.md`
+Next: the operator tries p1, p3 and p4 with a finger; p2 is the only phase left and starts when they ask
+Blockers: none for p1. p2 needs the operator to try a finger swipe (see p2).
+Added 2026-12-26 on request, outside the phases: control panel at the top right.
+`CornerStrip` (invisible strip, 240 wide, 32 high in apps, 40 on the home screen)
+opens Quick Settings on a downward pull and passes plain taps through.
+`PanelToTop` moves `ControlCenterWindow` up by the empty part of its window region,
+in tablet mode only. Checked with mouse and simulated touch on the home screen and in
+Calculator; `test.ps1` and `build.ps1` returned 0. The operator confirmed it with a real finger: 13 logged pulls, 12 landing at the very edge (0) and one at 7, so reading touches directly probably fixed it, not the taller strip. Not checked: upright
+screen, administrator apps. p2 must keep clear of this strip.
+Backups: `backup/before-control-center/`, `backup/before-finger-pull/`.
+Added 2026-12-26 on request, outside the phases: Start replacement, tablet mode only.
+`WinKeyWatcher` (own thread) turns a lone Win press into home/back; `TakeOver` closes
+Start with Esc once its window (StartMenuExperienceHost, uncloaked) has the keyboard.
+Ctrl+Esc still opens Start; `winkey=off` or the tray item switches this off. Also a
+Power menu and typing to search. Checked with mouse, injected keys and simulated touch;
+`test.ps1` and `build.ps1` returned 0. Not run: Sleep, Restart, Shut down, the tray item
+itself, a physical Win key, administrator apps. Backup: `backup/before-start/`.
+Then, on request: `StartCover` (invisible window over the taskbar's Start button, placed by
+`StartButtonFinder` through UI Automation) keeps Start from opening at all; `TakeOver` stays
+as the fallback. With no app open, the Win key hides the home screen. Mouse and simulated
+touch: Start never appeared in 6 of 6 taps. Backup: `backup/before-start-cover/`.
+Validation: checks passed for p1, p3 and p4 (see their shards); finger use not tested
+Audit: self-audit by the author, 1 round, closed; findings repaired in place. No
+independent auditor was used.
+
+## Goal
+With the keyboard detached, Tablet Home feels close to an iPad: Windows' own
+panels act as Control Center, Notification Center, app switcher and search; a
+swipe up goes home from any app; icons can be arranged and grouped in folders.
+
+## Scope contract
+- **Requested outcome:** an iPad-like experience that integrates with existing
+  Windows components instead of rebuilding them.
+- **Named semantic boundary:** the Tablet Home launcher (`TabletHome.cs`) while
+  tablet mode is active.
+- **Explicit inclusions:** Quick Settings, notifications, Task View, snap
+  layouts, widgets and Windows Search opened from Tablet Home; swipe-up bar;
+  drag to arrange; folders; the Dock menu bug.
+- **Explicit exclusions:** none stated by the operator.
+- **Intent class:** bounded outcome
+
+## Non-goals
+- Replacing or restyling the Windows panels. Windows does not allow it.
+- Replacing the Windows shell or taskbar, or changing Windows settings beyond
+  the single-tap setting Tablet Home already manages and restores.
+- Any change to how desktop mode behaves.
+- Folders in the Dock, folders inside folders.
+
+## Phase map
+**Phase p1 — Windows panels work from the home screen, and the two bugs are fixed**
+- Enters when: start here, after approval
+- Done signal: Done criteria in the p1 shard
+- If it fails: restore the p1 backup, stop and report
+- Shard: `plans/tablet-home-ipad-p1.md`
+
+**Phase p2 — Swipe up goes home from any app; Split and open apps are one tap away**
+- Enters when: p1 is done (uses its shortcut sender)
+- Done signal: Done criteria in the p2 shard
+- If it fails: turn the bar off; the floating Home button still works
+- Shard: `plans/tablet-home-ipad-p2.md`
+
+**Phase p3 — Icons can be dragged into any order, and in and out of the Dock**
+- Enters when: p1 is done. Creates `tests.cs` and `test.ps1`.
+- Done signal: Done criteria in the p3 shard
+- If it fails: restore the p3 backup; without saved order the list stays A to Z
+- Shard: `plans/tablet-home-ipad-p3.md`
+
+**Phase p4 — Dropping one app on another makes a folder**
+- Enters when: p3 is done (uses its drag and saved order)
+- Done signal: Done criteria in the p4 shard
+- If it fails: restore the p4 backup; arranging still works
+- Shard: `plans/tablet-home-ipad-p4.md`
+
+## Files touched
+- `TabletHome.cs` — P1, P2, P3, P4 — all app source; phases run one at a time
+- `tests.cs` — P3 (created), P4, P2 — checks for the pure logic
+- `test.ps1` — P3 — builds and runs `tests.cs`
+- `settings.txt` — P2, P3, P4 — new lines written by the app itself
+- `backup/` — P1, P2, P3, P4 — copy of source, exe and settings before each phase
+
+## Background findings
+Checked on this PC on 2026-12-26 by opening each panel and reading which window
+came to the front:
+
+| Route | Result |
+|---|---|
+| Win+A | Quick Settings (`ControlCenterWindow`) — works |
+| Win+N | Notification Center — works |
+| Win+S | Windows Search — works |
+| Win+W | Widgets (`WindowsDashboard`) — works |
+| Win+Tab | Task View — works |
+| Win+Z | opens a small flyout at the top right of the app in front — taken to be snap layouts; its contents were not inspected |
+| `ms-actioncenter:controlcenter/...` link | wrong: opens File Explorer |
+| `shell:::{3080F90E-...}` | wrong: shows an Explorer error box |
+
+- The first five were repeated with the full-screen home screen in front. All
+  opened on top of it. After Esc the home screen was in front again, except
+  after Task View.
+- The last row is the exact command `Controller.TaskView` uses, so the "Open
+  apps" button and holding the floating button are broken today.
+- `HomeWindow.ShowMenu`: a `//` comment swallows the "Add to Dock" row. The next
+  `if` then becomes the body of the `else if`, so docked apps lose the
+  Hide/Show row as well.
+- The screen reports 1368 x 912 to a program that ignores display scaling. The
+  taskbar takes the bottom 48.
+- The tablet taskbar setting (`ExpandableTaskbar`) is on. With the keyboard
+  detached the taskbar shrinks, and swiping up from the very edge belongs to
+  Windows. The swipe bar must therefore sit above that edge.
+- The keyboard was attached during all of these checks.
+
+## Done criteria
+- In tablet mode, all of these work in one sitting on the final build: open each
+  Windows panel, go home by swiping, rearrange icons, make a folder, restart
+  Tablet Home and find the arrangement intact.
+- Switching to desktop mode hides everything Tablet Home adds and restores
+  window sizes, as it does today.
+- No new entry in `error.log` during that run.
+
+## Parking lot
+- Esc does not close the hold menu on the home screen; existed before p1. Tapping
+  outside works.
+- Dock that slides over apps, with recent apps — useful, separate from the above.
+- Open and close animations that grow from the icon — finishing touch.
+- App Library page with automatic groups — finishing touch.
+- Own widgets on the home screen — replaced for now by the Windows panel.
+- Own app switcher with live previews and flick-to-close — replaced by Task View.

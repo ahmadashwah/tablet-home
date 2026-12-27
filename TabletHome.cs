@@ -2003,6 +2003,9 @@ namespace TabletHome
             home = new HomeWindow(this);
             button = new FloatButton(this);
             corner = new CornerStrip(this);
+            // Before any events come in: one that arrives while a window is being created would try to
+            // create it again, which ends the program.
+            foreach (var win in new Window[] { home, button, corner }) new WindowInteropHelper(win).EnsureHandle();
             taskbarHider = new TaskbarHider(System.IO.Path.Combine(dir, Program.TaskbarMarker));
             taskbarReader = new TaskbarReader(delegate(TaskbarState s) { Taskbar = s; home.TaskbarChanged(); });
             winKey = new WinKeyWatcher(delegate { if (active) HomeOrBack(); });

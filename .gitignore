@@ -5,6 +5,7 @@
 settings.txt
 icons/
 restore-double-click.flag
+restore-display-scale.flag
 error.log
 
 # Local copies of earlier versions

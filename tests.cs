@@ -98,6 +98,22 @@ namespace TabletHome
             r = Reload("infolder=q|b", "folder=p|P", "folder=q|Q", "infolder=p|a", "infolder=q|a");
             Same("an app listed in two folders stays in the first", r.Folders.Select(x => x.Name + ":" + string.Join("+", x.Apps)), "P:a", "Q:b");
 
+            True("225% is one step above a recommended 200%", DisplayScale.StepFor(225, -4, 3) == 1 && DisplayScale.StepFor(200, -4, 3) == 0);
+            True("steps count from another recommended scale too", DisplayScale.StepFor(225, -2, 4) == 3 && DisplayScale.StepFor(100, -2, 4) == -2);
+            True("a scale the screen lacks is refused", DisplayScale.StepFor(225, -2, 2) == null && DisplayScale.StepFor(210, -4, 3) == null);
+            True("the home screen keeps its size", Math.Abs(DisplayScale.ZoomFor(2.25) * 2.25 - 2) < 1e-9 && DisplayScale.ZoomFor(2) == 1 && DisplayScale.ZoomFor(1.5) == 1);
+            True("bigger display is on unless turned off", Reload("mode=Auto").Bigger && !SaveAndLoad(x => x.Bigger = false).Bigger);
+            var bar = new TaskbarState();
+            bar.AddApp("Appid: MSEdge", "Microsoft Edge pinned"); bar.AddApp("Appid: X!App", "A - B - 2 running windows pinned"); bar.AddApp("Appid: C:\\p\\q.exe", "Q - 1 running window"); bar.AddApp("Appid: X!App", "A - 1 running window"); bar.AddApp("StartButton", "Start");
+            Same("taskbar buttons in order", bar.Ids, "MSEdge", "X!App", "C:\\p\\q.exe");
+            Same("only open apps, with their names", bar.Open.Select(o => o.Key + "=" + o.Value), "X!App=A - B", "C:\\p\\q.exe=Q");
+            True("a window belongs to the app with its id", Controller.IsSameApp("MSEdge", "msedge", @"C:\e\msedge.exe") && !Controller.IsSameApp("MSEdge", "Other", @"C:\e\MSEdge"));
+            True("without an id the program decides", Controller.IsSameApp(@"{6D809377}\Git\git-gui.exe", null, @"C:\Git\Git-Gui.exe") && !Controller.IsSameApp(@"{6D809377}\Git\git-gui.exe", null, @"C:\Git\gui.exe") && !Controller.IsSameApp("x", null, ""));
+            True("a program does not pass for a Store app or for its namesake elsewhere", !Controller.IsSameApp("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App", null, @"C:\x\app.exe") && !Controller.IsSameApp(@"{6D809377}\Git\setup.exe", null, @"C:\Other\setup.exe") && Controller.IsSameApp(@"C:\Tools\a.exe", null, @"c:\tools\A.exe"));
+            True("or an id that names the program", Controller.IsSameApp("Microsoft.Windows.Explorer", null, @"C:\Windows\explorer.exe") && Controller.IsSameApp("Microsoft.Office.WINWORD.EXE.15", null, @"C:\o\WINWORD.EXE") && !Controller.IsSameApp("Microsoft.InternetExplorer.Default", null, @"C:\Windows\explorer.exe"));
+            True("open apps fit, or leave a place for the rest", Layout.OpenRoom(1368, 4, 9) == 9 && Layout.OpenRoom(1368, 4, 10) == 8 && Layout.OpenRoom(1368, 4, 12) == 8 && Layout.OpenRoom(912, 8, 3) == 0);
+            True("the control panel starts above the screen and ends in place", PanelToTop.Above(0) == 1 && PanelToTop.Above(-1) == 1 && PanelToTop.Above(0.5) < 0.2 && PanelToTop.Above(1) == 0 && PanelToTop.Above(9) == 0);
+
             Console.WriteLine(failed == 0 ? "All checks passed." : failed + " checks failed.");
             return failed == 0 ? 0 : 1;
         }

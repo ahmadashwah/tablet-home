@@ -7,11 +7,16 @@ Built for and tested on a Surface Pro 7.
 
 - Full-screen home with large app icons, pages, folders, search and a Dock
 - Opens apps with one tap and maximizes them
+- The Dock also shows the apps that are open; hold one to pick a window or close it
+- Weather, keyboard language, taskbar icons, Quick Settings and notifications are
+  one tap away
 - Follows the keyboard: detach it for tablet mode, attach it for desktop mode
   (or choose a mode from the tray icon)
 - In tablet mode, replaces the Start menu: the Windows key and the taskbar's
   Start button open Tablet Home
 - Pull down from the top-right corner for the Windows control panel
+- Raises the display scale to 225% in tablet mode and sets it to 200% in desktop
+  mode, on built-in screens that offer both (can be turned off from the tray icon)
 
 Ctrl+Esc still opens the original Start menu.
 
@@ -35,5 +40,6 @@ The app keeps its settings and cached icons next to `TabletHome.exe`.
 ## Files
 
 - `TabletHome.cs`: all the source code
+- `app.manifest`: lets the app stay sharp when the display scale changes
 - `tests.cs`: automated checks
 - `plans/`: the development plan and its progress

@@ -29,6 +29,32 @@ Then, on request: `StartCover` (invisible window over the taskbar's Start button
 `StartButtonFinder` through UI Automation) keeps Start from opening at all; `TakeOver` stays
 as the fallback. With no app open, the Win key hides the home screen. Mouse and simulated
 touch: Start never appeared in 6 of 6 taps. Backup: `backup/before-start-cover/`.
+Added 2026-12-26 on request, outside the phases: display scale 225% in tablet mode, 200%
+in desktop mode (`DisplayScale`, an undocumented Windows call, built-in screen only).
+`restore-display-scale.flag` puts 200% back after a crash. `app.manifest` makes the app
+redraw at each scale; the home screen shrinks by the same factor to keep its layout.
+Off switch: tray item, or `scale=off`. Checked with mouse and simulated touch: mode
+changes, exit, crash recovery, dragging, Start cover, corner pull. Not run: the tray item
+itself, detaching the keyboard, an external screen. Backup: `backup/before-scale/`.
+Added 2026-12-26 on request, outside the phases: the home screen repeats what the taskbar
+shows. `TaskbarReader` (was `StartButtonFinder`) reads it through UI Automation about once a
+second. Dock: kept apps, a divider, then other open apps; a dot marks what is open; "+N" opens
+Task View when they do not fit. Hold an app for its windows and Close. Header: weather text,
+language button (Win+Space), taskbar icons. `Launch` goes to an open window first. Checked
+with mouse and simulated touch. Not run: "+N" on screen (unit check only), pressing the update
+icon, upright screen, Windows in another language (tray and weather go by English names).
+Not repeated: unread badges and the notification bell. Backup: `backup/before-dock-apps/`.
+Then, on request: `PanelToTop` moves the control panel only when this app opened it
+(`Expect`); from the taskbar or Win+A it stays at the bottom. Windows' panel cannot fill the
+screen: it accepts the size, then shows nothing, so full screen needs a panel of our own.
+Also fixed: an auto-hidden taskbar reports nothing unless its inner window is asked
+(`BarWindow`); windows shown twice at once at startup (`UpdateButton` now takes turns); the
+Home button misplaced when the scale changes during startup (`Settle`, 10 of 10 starts
+correct). The taskbar was opened through its own button, not a finger on an auto-hidden
+taskbar. Backup: `backup/before-panel-place/`.
+Then, on request: the panel slides down from above the screen in 300 ms when this app opens
+it (`Above`). Filmed on the home screen and in Calculator: no flash at the bottom. Closing
+still uses Windows' own animation. Backup: `backup/before-slide-down/`.
 Validation: checks passed for p1, p3 and p4 (see their shards); finger use not tested
 Audit: self-audit by the author, 1 round, closed; findings repaired in place. No
 independent auditor was used.

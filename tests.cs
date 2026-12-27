@@ -114,6 +114,21 @@ namespace TabletHome
             True("open apps fit, or leave a place for the rest", Layout.OpenRoom(1368, 4, 9) == 9 && Layout.OpenRoom(1368, 4, 10) == 8 && Layout.OpenRoom(1368, 4, 12) == 8 && Layout.OpenRoom(912, 8, 3) == 0);
             True("the control panel starts above the screen and ends in place", PanelToTop.Above(0) == 1 && PanelToTop.Above(-1) == 1 && PanelToTop.Above(0.5) < 0.2 && PanelToTop.Above(1) == 0 && PanelToTop.Above(9) == 0);
 
+            Func<double, int, int, HoldWatch> swipe = delegate(double far, int rest, int fingers)
+            {
+                var h = new HoldWatch(); long t = 1000;
+                for (int i = 0; i <= 10; i++) h.Feed(1, 0.7, 1 - far * i / 10, t += 15);
+                for (int i = 0; i < rest / 15; i++) h.Feed(fingers, 0.7 + (i % 2) * 0.004, 1 - far, t += 15);
+                return h;
+            };
+            True("hold: a swipe that stops counts", swipe(0.3, 600, 1).Held(1165 + 600));
+            True("hold: a swipe that goes on does not", !swipe(0.3, 150, 1).Held(1165 + 150));
+            True("hold: a finger that stays where it came down does not", !swipe(0.01, 900, 1).Held(1165 + 900));
+            True("hold: two fingers do not", !swipe(0.3, 600, 2).Held(1165 + 600));
+            var hw = swipe(0.3, 600, 1); True("hold: not once the reports stop", !hw.Held(1165 + 1200));
+            hw.Done(); True("hold: only once for each touch", !hw.Held(1165 + 600));
+            hw.Feed(0, 0, 0, 1800); True("hold: not after letting go", !hw.Down && !hw.Held(1800));
+
             Console.WriteLine(failed == 0 ? "All checks passed." : failed + " checks failed.");
             return failed == 0 ? 0 : 1;
         }

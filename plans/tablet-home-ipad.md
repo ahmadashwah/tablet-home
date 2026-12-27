@@ -78,6 +78,15 @@ Tried and dropped: a full-screen strip with `DisableTouchWhenFullscreen`. It sto
 but also the side swipes, and Windows then counts every app as full screen (notifications).
 Tested with simulated swipes of 0.1 to 2.5 s at home and in Calculator, side swipes, exit and
 crash; not with a finger. Backup: `backup/before-swipe-home/`.
+2026-12-26, app switcher (issue 2, asked for by the operator; replaces Task View and the earlier
+non-goal "own app switcher"): a layer on the home screen with DWM thumbnails, also for minimized
+windows. Swipe and hold: Windows keeps edge touches from every window, so `TouchReader` reads the
+touch screen through raw input; a hold counts only when Start was open during the same touch, which
+proves it was the bottom edge and makes the screen's rotation irrelevant. It needs the setting
+"Windows key and Start open Tablet Home". Timers for holding need Normal priority: lower ones
+wait while touch reports stream in. A window still open 1.5 s after it was told to close comes
+forward, because it probably asks something. Checked with simulated touch; not with a real
+finger or an upright screen.
 Validation: checks passed for p1, p3 and p4 (see their shards); finger use not tested
 Audit: self-audit by the author, 1 round, closed; findings repaired in place. No
 independent auditor was used.

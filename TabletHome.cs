@@ -116,6 +116,7 @@ namespace TabletHome
         }
         [DllImport("user32.dll")] public static extern int GetWindowRgnBox(IntPtr h, out RECT r);
         [DllImport("user32.dll")] public static extern int SetWindowRgn(IntPtr h, IntPtr region, bool redraw); // takes over the region
+        [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr h, uint key, byte alpha, uint flags);
         [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
         [StructLayout(LayoutKind.Sequential)] public struct APPBARDATA { public int size; public IntPtr window; public uint message, edge; public RECT place; public IntPtr state; }
         [DllImport("shell32.dll")] public static extern IntPtr SHAppBarMessage(uint message, ref APPBARDATA d);
@@ -181,6 +182,15 @@ namespace TabletHome
         }
 
         public static void Press(byte vk) { SendInput(2, new[] { Key(vk, false), Key(vk, true) }, Marshal.SizeOf(typeof(INPUT))); }
+
+        // Types text into whatever has the keyboard.
+        public static void Type(string text)
+        {
+            var all = new List<INPUT>();
+            foreach (char c in text)
+                for (uint up = 0; up <= 2; up += 2) { var i = new INPUT(); i.type = 1; i.ki.scan = c; i.ki.flags = 4 | up; i.ki.extra = OwnKey; all.Add(i); } // 4: a character, not a key
+            if (all.Count > 0) SendInput((uint)all.Count, all.ToArray(), Marshal.SizeOf(typeof(INPUT)));
+        }
 
         // Lets go of the Win key without opening Start: Windows only opens it when no other key
         // was pressed in between, so an unused key goes first.
@@ -573,6 +583,34 @@ namespace TabletHome
         }
     }
 
+    // The on-screen keyboard. Windows only brings it up by itself when a text box is tapped.
+    static class TouchKeyboard
+    {
+        [ComImport, Guid("75CF2C57-9195-4931-8332-F0B409E916AF"), InterfaceType(ComInterfaceType.InterfaceIsIInspectable)]
+        interface IInputPaneInterop { [PreserveSig] int GetForWindow(IntPtr window, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object pane); }
+        [ComImport, Guid("8A6B3F26-7090-4793-944C-C3F2CDE26276"), InterfaceType(ComInterfaceType.InterfaceIsIInspectable)]
+        interface IInputPane2 { [PreserveSig] int TryShow([MarshalAs(UnmanagedType.I1)] out bool done); [PreserveSig] int TryHide([MarshalAs(UnmanagedType.I1)] out bool done); }
+        [DllImport("combase.dll", CharSet = CharSet.Unicode)] static extern int WindowsCreateString(string s, int length, out IntPtr text);
+        [DllImport("combase.dll")] static extern int WindowsDeleteString(IntPtr text);
+        [DllImport("combase.dll")] static extern int RoGetActivationFactory(IntPtr name, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object factory);
+
+        public static void Show(IntPtr window, bool on)
+        {
+            const string name = "Windows.UI.ViewManagement.InputPane";
+            IntPtr text;
+            if (WindowsCreateString(name, name.Length, out text) != 0) return;
+            try
+            {
+                object factory, pane; bool done;
+                Guid a = typeof(IInputPaneInterop).GUID, b = typeof(IInputPane2).GUID;
+                if (RoGetActivationFactory(text, ref a, out factory) != 0 || ((IInputPaneInterop)factory).GetForWindow(window, ref b, out pane) != 0) return;
+                if (on) ((IInputPane2)pane).TryShow(out done); else ((IInputPane2)pane).TryHide(out done);
+            }
+            catch (InvalidCastException) { }
+            finally { WindowsDeleteString(text); }
+        }
+    }
+
     // Takes the taskbar away in tablet mode. Hiding its window is not enough, because Windows shows
     // it again, for example when the Windows key is pressed. So it gets an empty shape instead:
     // Windows can still bring it up, but there is nothing to see or touch, and it can still be read.
@@ -599,7 +637,19 @@ namespace TabletHome
             return l;
         }
 
-        static bool IsCut(IntPtr h) { Native.RECT r; return Native.GetWindowRgnBox(h, out r) == Empty; }
+        // Windows gives the taskbar its shape back when it slides up, so it is made clear as well.
+        const int Clear = 0x80000 | 0x20; // can be see-through, lets touches pass
+        static bool IsCut(IntPtr h) { Native.RECT r; return Native.GetWindowRgnBox(h, out r) == Empty && (Native.GetWindowLong(h, -20) & Clear) == Clear; }
+        static bool IsWhole(IntPtr h) { Native.RECT r; return Native.GetWindowRgnBox(h, out r) != Empty && (Native.GetWindowLong(h, -20) & Clear) == 0; }
+
+        static void Cut(IntPtr h, bool cut)
+        {
+            int style = Native.GetWindowLong(h, -20);
+            if (cut) Native.SetWindowLong(h, -20, style | Clear);
+            Native.SetLayeredWindowAttributes(h, 0, (byte)(cut ? 0 : 255), 2);
+            if (!cut) Native.SetWindowLong(h, -20, style & ~Clear);
+            Native.SetWindowRgn(h, cut ? Native.CreateRectRgn(0, 0, 0, 0) : IntPtr.Zero, true);
+        }
 
         void Sync()
         {
@@ -609,7 +659,7 @@ namespace TabletHome
                 var bars = Bars();
                 if (bars.Count == 0) return; // Windows would report "always shown"; Check tries again
                 foreach (var h in bars)
-                    if (IsCut(h) != cut) Native.SetWindowRgn(h, cut ? Native.CreateRectRgn(0, 0, 0, 0) : IntPtr.Zero, true);
+                    if (cut ? !IsCut(h) : !IsWhole(h)) Cut(h, cut);
                 // One that does not hide itself would leave an empty strip below the apps.
                 try
                 {
@@ -636,6 +686,7 @@ namespace TabletHome
             Mutex m;
             if (Mutex.TryOpenExisting(Program.InstanceName, out m)) { m.Dispose(); return; } // started again, so that one decides
             new TaskbarHider(markerPath).Finish();
+            StartHider.Set(false);
         }
 
         public static void StartGuard()
@@ -646,6 +697,44 @@ namespace TabletHome
                     System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location, "/guard " + own.Id) { UseShellExecute = false }).Dispose();
             }
             catch { }
+        }
+    }
+
+    // Keeps Start out of sight in tablet mode. A swipe up from the bottom edge opens it before this
+    // app can step in, so it gets an empty shape beforehand. Windows takes that back each time.
+    class StartHider
+    {
+        volatile bool wanted;
+        int asked; // requests since the worker last had nothing to do
+
+        // Waits for Start to answer, so it runs off the UI thread. One worker at a time, which goes
+        // on until it has done what was asked last.
+        public void Request(bool on)
+        {
+            wanted = on;
+            if (Interlocked.Increment(ref asked) > 1) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int n;
+                do { n = Thread.VolatileRead(ref asked); Sync(); } while (Interlocked.CompareExchange(ref asked, 0, n) != n);
+            });
+        }
+
+        public void Finish() { wanted = false; Sync(); }
+
+        void Sync() { lock (this) { try { Set(wanted); } catch { } } } // no list of processes right now
+
+        public static void Set(bool hide)
+        {
+            var ids = new HashSet<uint>();
+            foreach (var p in System.Diagnostics.Process.GetProcessesByName("StartMenuExperienceHost")) using (p) ids.Add((uint)p.Id);
+            for (IntPtr h = IntPtr.Zero; (h = Native.FindWindowEx(IntPtr.Zero, h, "Windows.UI.Core.CoreWindow", null)) != IntPtr.Zero; )
+            {
+                uint pid; Native.GetWindowThreadProcessId(h, out pid);
+                Native.RECT r;
+                if (ids.Contains(pid) && (Native.GetWindowRgnBox(h, out r) == 1) != hide)
+                    Native.SetWindowRgn(h, hide ? Native.CreateRectRgn(0, 0, 0, 0) : IntPtr.Zero, true);
+            }
         }
     }
 
@@ -852,6 +941,14 @@ namespace TabletHome
             search.CaretIndex = search.Text.Length;
         }
 
+        bool keyboardShown;
+        void StartSearch()
+        {
+            search.Focus();
+            search.CaretIndex = search.Text.Length;
+            if (Controller.IsDetached()) { keyboardShown = true; TouchKeyboard.Show(Handle, true); }
+        }
+
         void Build()
         {
             RefreshWallpaper();
@@ -889,7 +986,20 @@ namespace TabletHome
             search.FontSize = 18; search.Padding = new Thickness(18, 0, 18, 0); search.VerticalContentAlignment = VerticalAlignment.Center;
             search.TextChanged += delegate { hint.Visibility = search.Text == "" ? Visibility.Visible : Visibility.Collapsed; page = 0; Rebuild(); };
             search.KeyDown += delegate(object s, KeyEventArgs e) { if (e.Key == Key.Enter && search.Text.Trim() != "") { var a = Found(search.Text.Trim()).FirstOrDefault(); if (a != null) Open(a); } };
-            inner.Children.Add(search); inner.Children.Add(hint); box.Child = inner;
+            // For files, settings and the web. Shows while searching; only its symbol when there is little room.
+            var more = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var moreText = new TextBlock { Text = "Search Windows", FontSize = 15, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+            more.Children.Add(Glyph("\uE721", 16)); more.Children.Add(moreText);
+            var windowsSearch = new Border { Height = 36, CornerRadius = new CornerRadius(18), Background = Tint(80, 255), Padding = new Thickness(12, 0, 12, 0), Margin = new Thickness(0, 0, 6, 0), Child = more, Visibility = Visibility.Collapsed };
+            OnTap(windowsSearch, "Search Windows", delegate { string q = search.Text.Trim(); search.Text = ""; root.Focus(); ctl.SearchWindows(q); });
+            Action offer = delegate { windowsSearch.Visibility = search.IsKeyboardFocused || search.Text != "" ? Visibility.Visible : Visibility.Collapsed; };
+            search.TextChanged += delegate { offer(); };
+            search.GotKeyboardFocus += delegate { offer(); };
+            search.LostKeyboardFocus += delegate { offer(); if (keyboardShown) { keyboardShown = false; TouchKeyboard.Show(Handle, false); } };
+            box.SizeChanged += delegate { moreText.Visibility = box.ActualWidth > 360 ? Visibility.Visible : Visibility.Collapsed; };
+            inner.ColumnDefinitions.Add(new ColumnDefinition()); inner.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            Grid.SetColumn(windowsSearch, 1);
+            inner.Children.Add(search); inner.Children.Add(hint); inner.Children.Add(windowsSearch); box.Child = inner;
             Grid.SetColumn(box, 1); head.Children.Add(box);
 
             var right = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
@@ -1070,7 +1180,7 @@ namespace TabletHome
             if (wasDrag)
             {
                 if (area != pageArea) return;
-                if (vertical && dy > Math.Abs(dx)) { if (dy >= 90) ctl.Shortcut(Controller.KeySearch); return; }
+                if (vertical && dy > Math.Abs(dx)) { if (dy >= 90) StartSearch(); return; }
                 if (dx < -70 && page < pages - 1) page++;
                 else if (dx > 70 && page > 0) page--;
                 GoToPage(true);
@@ -1866,6 +1976,8 @@ namespace TabletHome
         readonly WinKeyWatcher winKey;
         readonly TaskbarReader taskbarReader;
         readonly TaskbarHider taskbarHider; bool guarded;
+        readonly StartHider startHider = new StartHider();
+        IntPtr shownStart; // the normal Start menu, opened with Ctrl+Esc
         IntPtr lastApp; // the app used most recently, to return to
         readonly PanelToTop panelToTop = new PanelToTop();
         readonly SingleTap tap;
@@ -1924,7 +2036,7 @@ namespace TabletHome
             corner.DpiChanged += delegate { home.Dispatcher.BeginInvoke(new Action(FitWindows)); };
             home.Prepare();
             Apply();
-            if (!active) { scale.Request(false); taskbarHider.Request(false); } // left over from a crash
+            if (!active) { scale.Request(false); taskbarHider.Request(false); startHider.Request(false); } // left over from a crash
         }
 
         void FitWindows()
@@ -1935,14 +2047,14 @@ namespace TabletHome
         }
 
         // Windows reports 0 here when the keyboard is detached or folded behind the screen.
-        static bool IsDetached() { return Native.GetSystemMetrics(0x2003) == 0; }
+        public static bool IsDetached() { return Native.GetSystemMetrics(0x2003) == 0; }
 
         void Poll()
         {
             bool now = IsDetached();
             if (now != lastSlate) { if (++slateStable >= 2) { lastSlate = now; slateStable = 0; Apply(); } }
             else slateStable = 0;
-            if (active) { if (home.IsVisible) home.Tick(); max.Consider(Native.GetForegroundWindow()); taskbarHider.Check(); UpdateButton(); }
+            if (active) { if (home.IsVisible) home.Tick(); max.Consider(Native.GetForegroundWindow()); taskbarHider.Check(); HideStart(); UpdateButton(); }
         }
 
         void Apply()
@@ -1957,7 +2069,7 @@ namespace TabletHome
             if (want)
             {
                 if (!guarded) { guarded = true; TaskbarHider.StartGuard(); }
-                taskbarHider.Request(true);
+                taskbarHider.Request(true); HideStart();
                 scale.Request(Set.Bigger);
                 tap.Request(true);
                 max.Enter();
@@ -1974,7 +2086,7 @@ namespace TabletHome
                 home.Hide(); button.Hide(); corner.Hide(); panelToTop.Stop();
                 max.Leave();
                 scale.Request(false);
-                taskbarHider.Request(false);
+                taskbarHider.Request(false); startHider.Request(false);
                 tap.Request(false);
                 running.Clear(); pending.Clear();
             }
@@ -1990,7 +2102,11 @@ namespace TabletHome
             if (Native.ClassOf(hwnd) == PanelToTop.ClassName) panelToTop.Follow(hwnd);
             max.Consider(hwnd);
             if (ev == 3) NoteApp(hwnd);
-            if (Set.WinKey && ev != 0x8002 && !winKey.StartWanted && IsStartMenu(hwnd)) { TakeOver(hwnd); return; }
+            if (Set.WinKey && ev != 0x8002 && IsStartMenu(hwnd))
+            {
+                if (hwnd != shownStart && !winKey.StartWanted) { TakeOver(hwnd); return; }
+                shownStart = hwnd; startHider.Request(false);
+            }
             if (ev == 3) UpdateButton();
         }
 
@@ -2269,25 +2385,35 @@ namespace TabletHome
 
         static bool IsOpen(IntPtr h) { return Maximizer.IsAppWindow(h) && !Native.IsIconic(h); }
 
+        void HideStart()
+        {
+            if (shownStart != IntPtr.Zero && !winKey.StartWanted && !IsStartMenu(shownStart)) shownStart = IntPtr.Zero;
+            startHider.Request(Set.WinKey && shownStart == IntPtr.Zero && !winKey.StartWanted);
+        }
+
         // Start shows itself before it takes the keyboard, so one try is not enough: keep the home
         // screen in front until Start has closed.
         void TakeOver(IntPtr start)
         {
             if (takeOver != null) return;
             GoHome();
-            int n = 0, escAt = 0;
+            int n = 0, escAt = 0, seen = 0;
             takeOver = new DispatcherTimer(DispatcherPriority.Send) { Interval = TimeSpan.FromMilliseconds(30) };
             takeOver.Tick += delegate
             {
                 bool front = Native.GetForegroundWindow() == home.Handle, open = IsStartMenu(start);
-                if (active && ++n < 50 && (open || !front))
+                n++;
+                if (open) seen = n; // it stays for as long as the finger does
+                if (active && n < 500 && n - seen < 50 && (open || !front))
                 {
-                    if (!front && !open) home.Present();
+                    // While it closes, Start hands over to the app that was in front before.
+                    if (!front && (!open || Maximizer.IsAppWindow(Native.GetForegroundWindow()))) home.Present();
                     // Esc is what closes Start; coming forward does not. Only once Start has the keyboard.
                     else if (open && n >= escAt && Native.ClassOf(Native.GetForegroundWindow()) == "Windows.UI.Core.CoreWindow") { escAt = n + 8; Native.Press(0x1B); }
                     return;
                 }
                 takeOver.Stop(); takeOver = null;
+                if (active) HideStart();
                 UpdateButton();
             };
             takeOver.Start();
@@ -2296,13 +2422,15 @@ namespace TabletHome
 
         // The Start button cannot be reassigned, so the home screen takes over once Start appears.
         // Its window always exists; it is only "cloaked" while closed. Titles depend on the language.
-        static bool IsStartMenu(IntPtr h)
+        static bool IsStartMenu(IntPtr h) { return IsOpenPanelOf(h, "StartMenuExperienceHost"); }
+
+        static bool IsOpenPanelOf(IntPtr h, string program)
         {
             if (Native.ClassOf(h) != "Windows.UI.Core.CoreWindow") return false;
             int cloaked;
             if (Native.DwmGetWindowAttribute(h, 14, out cloaked, 4) != 0 || cloaked != 0) return false;
             uint pid; Native.GetWindowThreadProcessId(h, out pid);
-            try { using (var p = System.Diagnostics.Process.GetProcessById((int)pid)) return p.ProcessName == "StartMenuExperienceHost"; } catch { return false; }
+            try { using (var p = System.Diagnostics.Process.GetProcessById((int)pid)) return p.ProcessName == program; } catch { return false; }
         }
 
         public void Sleep()
@@ -2341,6 +2469,23 @@ namespace TabletHome
             Native.WinShortcut(key);
         }
 
+        // Opens Windows' own search and types what was searched for here, once it has the keyboard.
+        public void SearchWindows(string text)
+        {
+            Shortcut(KeySearch);
+            if (text == "") return;
+            int n = 0, ready = 0;
+            var d = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+            d.Tick += delegate
+            {
+                ready = IsOpenPanelOf(Native.GetForegroundWindow(), "SearchHost") ? ready + 1 : 0;
+                if (ready < 8 && ++n < 60) return; // it loses the first letters when they come too early
+                d.Stop();
+                if (ready >= 8) Native.Type(text);
+            };
+            d.Start();
+        }
+
         public void ShowDesktop()
         {
             home.Hide();
@@ -2359,7 +2504,7 @@ namespace TabletHome
             start.Click += delegate { ToggleStartup(); start.Checked = File.Exists(startupLink); };
             m.Items.Add(start);
             var key = new WF.ToolStripMenuItem("Windows key and Start open Tablet Home") { Checked = Set.WinKey };
-            key.Click += delegate { Set.WinKey = key.Checked = !Set.WinKey; Set.Save(); winKey.Set(active && Set.WinKey); UpdateButton(); };
+            key.Click += delegate { Set.WinKey = key.Checked = !Set.WinKey; Set.Save(); winKey.Set(active && Set.WinKey); if (active) HideStart(); UpdateButton(); };
             m.Items.Add(key);
             var big = new WF.ToolStripMenuItem("Make everything bigger in tablet mode") { Checked = Set.Bigger };
             big.Click += delegate { Set.Bigger = big.Checked = !Set.Bigger; Set.Save(); if (active) { scale.Request(Set.Bigger); FitWindows(); } };
@@ -2398,6 +2543,7 @@ namespace TabletHome
             tap.Finish();
             scale.Finish();
             taskbarHider.Finish();
+            startHider.Finish();
             Exiting = true;
             winKey.Set(false);
             foreach (var h in hooks) Native.UnhookWinEvent(h);

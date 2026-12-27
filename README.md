@@ -17,6 +17,8 @@ Built for and tested on a Surface Pro 7.
 - Removes the taskbar in tablet mode and brings it back in desktop mode. A second,
   small `TabletHome.exe` process brings it back if the app crashes
 - Pull down from the top-right corner for the Windows control panel
+- Swipe down on the home screen to search your apps; **Search Windows** in the search
+  bar looks for the same words in files, settings and the web
 - Raises the display scale to 225% in tablet mode and sets it to 200% in desktop
   mode, on built-in screens that offer both (can be turned off from the tray icon)
 

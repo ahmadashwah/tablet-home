@@ -64,6 +64,20 @@ the home screen (3 of 3), so the swipe-up bar (p2) may not be needed. Win+T on a
 still shows window previews. Hidden icons and this app's own menu open from the home screen's
 taskbar icons button. Not tested: pressing a single taskbar icon while it is gone, a second
 screen, a taskbar set to always show. Backup: `backup/before-no-taskbar/`.
+Then, on request: a swipe down selects this app's search bar (`StartSearch`) and shows the
+on-screen keyboard when no keyboard is attached (`TouchKeyboard`). "Search Windows" in the bar
+opens Windows' search and types the same words there (`SearchWindows`). Tested with simulated
+touch, keyboard detached. The first simulated touch of each test run is lost, so tests start
+with a spare tap. Not tested: keyboard attached, upright screen. Backup:
+`backup/before-swipe-search/`.
+2026-12-26, swipe up: the "3 of 3" above was wrong for real use. Start showed for up to a second,
+and the takeover gave up after 1.5 s. Now Start has an empty shape in tablet mode (`StartHider`,
+renewed each time because Windows resets it), and the takeover lasts while Start is open. Ctrl+Esc
+shows Start as before. The taskbar is also made clear, because it could flash when it slid up.
+Tried and dropped: a full-screen strip with `DisableTouchWhenFullscreen`. It stopped the gesture
+but also the side swipes, and Windows then counts every app as full screen (notifications).
+Tested with simulated swipes of 0.1 to 2.5 s at home and in Calculator, side swipes, exit and
+crash; not with a finger. Backup: `backup/before-swipe-home/`.
 Validation: checks passed for p1, p3 and p4 (see their shards); finger use not tested
 Audit: self-audit by the author, 1 round, closed; findings repaired in place. No
 independent auditor was used.

@@ -55,6 +55,15 @@ taskbar. Backup: `backup/before-panel-place/`.
 Then, on request: the panel slides down from above the screen in 300 ms when this app opens
 it (`Above`). Filmed on the home screen and in Calculator: no flash at the bottom. Closing
 still uses Windows' own animation. Backup: `backup/before-slide-down/`.
+Then, on request: no taskbar in tablet mode (`TaskbarHider`). Hiding its window failed, since
+Windows shows it again, so it gets an empty shape; its buttons can still be read. A guard
+process restores it after a crash. The Start cover is removed. Tested: swipe up and Win+T at
+home and in Calculator, both ways to the control panel, Dock contents, desktop mode, exit,
+crash, restart. Windows' own swipe up from the bottom opens Start, which this app turns into
+the home screen (3 of 3), so the swipe-up bar (p2) may not be needed. Win+T on a keyboard
+still shows window previews. Hidden icons and this app's own menu open from the home screen's
+taskbar icons button. Not tested: pressing a single taskbar icon while it is gone, a second
+screen, a taskbar set to always show. Backup: `backup/before-no-taskbar/`.
 Validation: checks passed for p1, p3 and p4 (see their shards); finger use not tested
 Audit: self-audit by the author, 1 round, closed; findings repaired in place. No
 independent auditor was used.

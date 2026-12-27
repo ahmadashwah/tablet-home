@@ -115,6 +115,10 @@ namespace TabletHome
             return new Rect(b.Left * m.M11, b.Top * m.M22, b.Width * m.M11, b.Height * m.M22);
         }
         [DllImport("user32.dll")] public static extern int GetWindowRgnBox(IntPtr h, out RECT r);
+        [DllImport("user32.dll")] public static extern int SetWindowRgn(IntPtr h, IntPtr region, bool redraw); // takes over the region
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+        [StructLayout(LayoutKind.Sequential)] public struct APPBARDATA { public int size; public IntPtr window; public uint message, edge; public RECT place; public IntPtr state; }
+        [DllImport("shell32.dll")] public static extern IntPtr SHAppBarMessage(uint message, ref APPBARDATA d);
         [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT { public int x, y; }
@@ -566,6 +570,82 @@ namespace TabletHome
                 return Native.DisplayConfigSetDeviceInfo(ref s) == 0;
             }
             return false;
+        }
+    }
+
+    // Takes the taskbar away in tablet mode. Hiding its window is not enough, because Windows shows
+    // it again, for example when the Windows key is pressed. So it gets an empty shape instead:
+    // Windows can still bring it up, but there is nothing to see or touch, and it can still be read.
+    class TaskbarHider
+    {
+        const int Empty = 1; // the shape has no area
+        readonly string marker; // exists while the taskbar hides itself only because of this app
+        volatile bool wanted;
+
+        public TaskbarHider(string markerPath) { marker = markerPath; }
+
+        // Waits for the taskbar to answer, so it runs off the UI thread.
+        public void Request(bool on) { wanted = on; ThreadPool.QueueUserWorkItem(delegate { Sync(); }); }
+        public void Finish() { wanted = false; Sync(); }
+
+        // A restarted taskbar, or one on a new screen, has its normal shape.
+        public void Check() { if (wanted && Bars().Any(h => !IsCut(h))) Request(true); }
+
+        static List<IntPtr> Bars()
+        {
+            var l = new List<IntPtr>();
+            foreach (string c in new[] { "Shell_TrayWnd", "Shell_SecondaryTrayWnd" })
+                for (IntPtr h = IntPtr.Zero; (h = Native.FindWindowEx(IntPtr.Zero, h, c, null)) != IntPtr.Zero; ) l.Add(h);
+            return l;
+        }
+
+        static bool IsCut(IntPtr h) { Native.RECT r; return Native.GetWindowRgnBox(h, out r) == Empty; }
+
+        void Sync()
+        {
+            lock (this)
+            {
+                bool cut = wanted;
+                var bars = Bars();
+                if (bars.Count == 0) return; // Windows would report "always shown"; Check tries again
+                foreach (var h in bars)
+                    if (IsCut(h) != cut) Native.SetWindowRgn(h, cut ? Native.CreateRectRgn(0, 0, 0, 0) : IntPtr.Zero, true);
+                // One that does not hide itself would leave an empty strip below the apps.
+                try
+                {
+                    var d = new Native.APPBARDATA { size = Marshal.SizeOf(typeof(Native.APPBARDATA)) };
+                    long state = (long)Native.SHAppBarMessage(4, ref d);
+                    if (cut && (state & 1) == 0) { File.WriteAllText(marker, "the taskbar was always shown"); SetState(state | 1); }
+                    else if (!cut && File.Exists(marker)) { SetState(state & ~1L); File.Delete(marker); }
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+
+        static void SetState(long state)
+        {
+            var d = new Native.APPBARDATA { size = Marshal.SizeOf(typeof(Native.APPBARDATA)), window = Native.FindWindow("Shell_TrayWnd", null), state = new IntPtr(state) };
+            Native.SHAppBarMessage(10, ref d);
+        }
+
+        // A second copy of this program waits here and brings the taskbar back should the app crash.
+        public static void Guard(string pid, string markerPath)
+        {
+            try { using (var p = System.Diagnostics.Process.GetProcessById(int.Parse(pid))) p.WaitForExit(); } catch { } // gone already
+            Mutex m;
+            if (Mutex.TryOpenExisting(Program.InstanceName, out m)) { m.Dispose(); return; } // started again, so that one decides
+            new TaskbarHider(markerPath).Finish();
+        }
+
+        public static void StartGuard()
+        {
+            try
+            {
+                using (var own = System.Diagnostics.Process.GetCurrentProcess())
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location, "/guard " + own.Id) { UseShellExecute = false }).Dispose();
+            }
+            catch { }
         }
     }
 
@@ -1642,18 +1722,17 @@ namespace TabletHome
         public static string OneLine(string s) { return Regex.Replace(s ?? "", @"\s+", " ").Trim(); }
     }
 
-    // Reads the taskbar: where its Start button is, which apps are open and what its corner shows.
+    // Reads the taskbar: which apps are open and what its corner shows.
     // Asking the taskbar can be slow, so that happens on a separate thread.
     class TaskbarReader
     {
-        readonly Action<Rect> found;
         readonly Action<TaskbarState> read;
         readonly Dispatcher ui = Dispatcher.CurrentDispatcher;
         volatile bool on; volatile int wait;
 
-        public TaskbarReader(Action<Rect> onFound, Action<TaskbarState> onRead)
+        public TaskbarReader(Action<TaskbarState> onRead)
         {
-            found = onFound; read = onRead;
+            read = onRead;
             var th = new Thread(Loop) { IsBackground = true };
             th.SetApartmentState(ApartmentState.MTA); th.Start();
         }
@@ -1678,27 +1757,11 @@ namespace TabletHome
 
         void Loop()
         {
-            System.Windows.Automation.AutomationElement b = null;
-            Rect last = Rect.Empty; string before = null;
+            string before = null;
             while (true)
             {
                 Thread.Sleep(on ? 200 : 100);
-                if (!on) { last = Rect.Empty; before = null; wait = 0; continue; }
-                Rect r = Rect.Empty;
-                try
-                {
-                    if (b == null)
-                    {
-                        var bar = Bar();
-                        if (bar != null) b = bar.FindFirst(System.Windows.Automation.TreeScope.Descendants,
-                            new System.Windows.Automation.PropertyCondition(System.Windows.Automation.AutomationElement.AutomationIdProperty, "StartButton"));
-                    }
-                    if (b != null) r = b.Current.BoundingRectangle;
-                }
-                catch { b = null; } // for example while the taskbar restarts
-                if (r.IsEmpty) b = null;
-                else if (!Native.IsWindowVisible(BarWindow())) r = Rect.Empty; // hidden, so there is nothing to cover
-                if (r != last) { last = r; Rect to = r; ui.BeginInvoke(new Action(delegate { found(to); })); }
+                if (!on) { before = null; wait = 0; continue; }
                 if (wait > 0) { wait--; continue; }
                 wait = 4; // about once a second
                 TaskbarState s = null;
@@ -1732,7 +1795,7 @@ namespace TabletHome
             return s.Ids.Count == 0 && s.Hidden == null && s.Widgets == "" ? null : s; // still starting
         }
 
-        // Presses one of the taskbar's own buttons, which works while the taskbar is covered.
+        // Presses one of the taskbar's own buttons, which works while the taskbar is hidden.
         public static void Press(System.Windows.Automation.AutomationElement e)
         {
             ThreadPool.QueueUserWorkItem(delegate
@@ -1741,66 +1804,6 @@ namespace TabletHome
             });
         }
     }
-    // Invisible button on top of the taskbar's Start button, so that Start never opens. A right
-    // click or a long press still opens the menu that the Start button has.
-    class StartCover : Window
-    {
-        readonly Controller ctl;
-        Rect place = Rect.Empty; // in screen pixels
-        TouchDevice finger; DateTime since; bool down;
-
-        public StartCover(Controller c)
-        {
-            ctl = c;
-            Title = "Tablet Home Start button";
-            WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; AllowsTransparency = true;
-            Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0));
-            ShowInTaskbar = false; ShowActivated = false; Topmost = true; Width = 1; Height = 1;
-            System.Windows.Automation.AutomationProperties.SetName(this, "Tablet Home");
-            Stylus.SetIsPressAndHoldEnabled(this, false);
-            Stylus.SetIsFlicksEnabled(this, false);
-            Stylus.SetIsTapFeedbackEnabled(this, false);
-            SourceInitialized += delegate
-            {
-                IntPtr h = new WindowInteropHelper(this).Handle;
-                Native.SetWindowLong(h, -20, Native.GetWindowLong(h, -20) | 0x80 | 0x08000000);
-                HwndSource.FromHwnd(h).AddHook(delegate(IntPtr w, int msg, IntPtr wp, IntPtr lp, ref bool handled)
-                {
-                    if (msg == 0x21) { handled = true; return new IntPtr(3); } // MA_NOACTIVATE
-                    return IntPtr.Zero;
-                });
-            };
-            TouchDown += delegate(object s, TouchEventArgs e) { e.Handled = true; if (finger != null) return; finger = e.TouchDevice; CaptureTouch(finger); down = true; since = DateTime.Now; };
-            TouchMove += delegate(object s, TouchEventArgs e) { e.Handled = true; };
-            TouchUp += delegate(object s, TouchEventArgs e) { e.Handled = true; if (e.TouchDevice != finger) return; bool was = down; finger = null; down = false; if (was) Done(e.GetTouchPoint(this).Position); };
-            LostTouchCapture += delegate(object s, TouchEventArgs e) { if (e.TouchDevice == finger) { finger = null; down = false; } };
-            MouseLeftButtonDown += delegate { if (finger != null) return; down = true; since = DateTime.Now; CaptureMouse(); };
-            MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { if (finger != null) return; bool was = down; down = false; ReleaseMouseCapture(); if (was) Done(e.GetPosition(this)); };
-            LostMouseCapture += delegate { if (finger == null) down = false; };
-            MouseRightButtonUp += delegate { ctl.Shortcut(Controller.KeyStartMenuTools); };
-            Closing += delegate(object s, System.ComponentModel.CancelEventArgs e) { e.Cancel = !ctl.Exiting; };
-        }
-
-        void Done(Point p)
-        {
-            if (p.X < 0 || p.Y < 0 || p.X > ActualWidth || p.Y > ActualHeight) return; // moved off it to cancel
-            if ((DateTime.Now - since).TotalMilliseconds > 600) ctl.Shortcut(Controller.KeyStartMenuTools); else ctl.StartTapped();
-        }
-
-        public void MoveTo(Rect r) { place = r; }
-
-        public void Update(bool show)
-        {
-            var screen = WF.Screen.PrimaryScreen.Bounds;
-            // A taskbar that hides itself moves off the screen, and the button goes with it.
-            show = show && !place.IsEmpty && place.Width > 4 && place.Top < screen.Bottom - 8 && place.Bottom > screen.Top + 8;
-            if (!show) { if (IsVisible && !down) Hide(); return; }
-            if (!IsVisible) Show();
-            // The taskbar comes to the top when it is used, so go above it again each time.
-            Native.SetWindowPos(new WindowInteropHelper(this).Handle, new IntPtr(-1), (int)place.X, (int)place.Y, (int)place.Width, (int)place.Height, 0x10);
-        }
-    }
-
     // Keeps Windows' control panel at the top of the screen while it is open, but only when this
     // app opened it. From the taskbar or the keyboard it stays at the bottom, where Windows puts it.
     // It slides down from above the screen, which also hides the way Windows slides it up. Windows always opens
@@ -1861,8 +1864,8 @@ namespace TabletHome
         readonly FloatButton button;
         readonly CornerStrip corner;
         readonly WinKeyWatcher winKey;
-        readonly StartCover cover;
-        readonly TaskbarReader finder;
+        readonly TaskbarReader taskbarReader;
+        readonly TaskbarHider taskbarHider; bool guarded;
         IntPtr lastApp; // the app used most recently, to return to
         readonly PanelToTop panelToTop = new PanelToTop();
         readonly SingleTap tap;
@@ -1888,8 +1891,8 @@ namespace TabletHome
             home = new HomeWindow(this);
             button = new FloatButton(this);
             corner = new CornerStrip(this);
-            cover = new StartCover(this);
-            finder = new TaskbarReader(delegate(Rect r) { cover.MoveTo(r); UpdateButton(); }, delegate(TaskbarState s) { Taskbar = s; home.TaskbarChanged(); });
+            taskbarHider = new TaskbarHider(System.IO.Path.Combine(dir, Program.TaskbarMarker));
+            taskbarReader = new TaskbarReader(delegate(TaskbarState s) { Taskbar = s; home.TaskbarChanged(); });
             winKey = new WinKeyWatcher(delegate { if (active) HomeOrBack(); });
             max.NewWindow += delegate(IntPtr h)
             {
@@ -1921,7 +1924,7 @@ namespace TabletHome
             corner.DpiChanged += delegate { home.Dispatcher.BeginInvoke(new Action(FitWindows)); };
             home.Prepare();
             Apply();
-            if (!active) scale.Request(false); // left over from a crash
+            if (!active) { scale.Request(false); taskbarHider.Request(false); } // left over from a crash
         }
 
         void FitWindows()
@@ -1939,7 +1942,7 @@ namespace TabletHome
             bool now = IsDetached();
             if (now != lastSlate) { if (++slateStable >= 2) { lastSlate = now; slateStable = 0; Apply(); } }
             else slateStable = 0;
-            if (active) { if (home.IsVisible) home.Tick(); max.Consider(Native.GetForegroundWindow()); UpdateButton(); }
+            if (active) { if (home.IsVisible) home.Tick(); max.Consider(Native.GetForegroundWindow()); taskbarHider.Check(); UpdateButton(); }
         }
 
         void Apply()
@@ -1950,9 +1953,11 @@ namespace TabletHome
             tray.Text = want ? "Tablet Home: tablet mode" : "Tablet Home: desktop mode";
             if (want == active) return;
             active = want;
-            winKey.Set(active && Set.WinKey); finder.On = active;
+            winKey.Set(active && Set.WinKey); taskbarReader.On = active;
             if (want)
             {
+                if (!guarded) { guarded = true; TaskbarHider.StartGuard(); }
+                taskbarHider.Request(true);
                 scale.Request(Set.Bigger);
                 tap.Request(true);
                 max.Enter();
@@ -1966,9 +1971,10 @@ namespace TabletHome
             }
             else
             {
-                home.Hide(); button.Hide(); corner.Hide(); cover.Hide(); panelToTop.Stop();
+                home.Hide(); button.Hide(); corner.Hide(); panelToTop.Stop();
                 max.Leave();
                 scale.Request(false);
+                taskbarHider.Request(false);
                 tap.Request(false);
                 running.Clear(); pending.Clear();
             }
@@ -2012,19 +2018,9 @@ namespace TabletHome
                 if (!home.IsVisible || Maximizer.IsAppWindow(front)) panelOverHome = false; // moved on to an app
                 else if (show && (front == IntPtr.Zero || WindowsPanels.Contains(Native.ClassOf(front)))) show = false;
             }
-            cover.Update(show && Set.WinKey && !panelOverHome && !FillsScreen(front));
             if (show && !button.IsVisible) button.Show();
             else if (!show && button.IsVisible) button.Hide();
             button.Settle();
-        }
-
-        // Videos and games in full screen hide the taskbar; maximized apps end above it.
-        static bool FillsScreen(IntPtr h)
-        {
-            string c = Native.ClassOf(h);
-            if (c == "Progman" || c == "WorkerW" || c == "Shell_TrayWnd" || c == "Windows.UI.Core.CoreWindow") return false; // desktop, taskbar, Start
-            Native.RECT r; var b = WF.Screen.PrimaryScreen.Bounds;
-            return Native.GetWindowRect(h, out r) && r.left <= b.Left && r.top <= b.Top && r.right >= b.Right && r.bottom >= b.Bottom;
         }
 
         IntPtr OnMessage(IntPtr h, int msg, IntPtr w, IntPtr l, ref bool handled)
@@ -2219,7 +2215,7 @@ namespace TabletHome
         }
 
         // Asks the windows to close, so an app can still offer to save.
-        public void Close(string id) { foreach (var h in WindowsOf(id)) Native.PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); finder.Soon(); }
+        public void Close(string id) { foreach (var h in WindowsOf(id)) Native.PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); taskbarReader.Soon(); }
 
         public void PressTaskbar(System.Windows.Automation.AutomationElement e)
         {
@@ -2255,7 +2251,7 @@ namespace TabletHome
             try { System.Diagnostics.Process.Start("explorer.exe", "\"" + target + "\""); } catch { }
         }
 
-        public void GoHome() { finder.Soon(); NoteApp(Native.GetForegroundWindow()); home.Present(); UpdateButton(); }
+        public void GoHome() { taskbarReader.Soon(); NoteApp(Native.GetForegroundWindow()); home.Present(); UpdateButton(); }
 
         // Store apps can still be hidden when they come forward, so this is also asked later on.
         void NoteApp(IntPtr h) { if (Maximizer.IsAppWindow(h)) lastApp = h; }
@@ -2272,13 +2268,6 @@ namespace TabletHome
         }
 
         static bool IsOpen(IntPtr h) { return Maximizer.IsAppWindow(h) && !Native.IsIconic(h); }
-
-        public void StartTapped()
-        {
-            // Start or Search opened some other way would stay on top of the home screen.
-            if (Native.ClassOf(Native.GetForegroundWindow()) == "Windows.UI.Core.CoreWindow") Native.Press(0x1B);
-            HomeOrBack();
-        }
 
         // Start shows itself before it takes the keyboard, so one try is not enough: keep the home
         // screen in front until Start has closed.
@@ -2341,7 +2330,7 @@ namespace TabletHome
 
         // Windows' own panels, opened with their Win shortcuts. The matching links and shell
         // commands open the wrong window or an error on this version of Windows.
-        public const byte KeyQuickSettings = 0x41, KeyNotifications = 0x4E, KeySearch = 0x53, KeyWidgets = 0x57, KeyTaskView = 0x09, KeyStartMenuTools = 0x58, KeyLanguage = 0x20;
+        public const byte KeyQuickSettings = 0x41, KeyNotifications = 0x4E, KeySearch = 0x53, KeyWidgets = 0x57, KeyTaskView = 0x09, KeyLanguage = 0x20;
         static readonly HashSet<string> WindowsPanels = new HashSet<string> { "ControlCenterWindow", "Windows.UI.Core.CoreWindow", "WindowsDashboard", "XamlExplorerHostIslandWindow", "TopLevelWindowForOverflowXamlIsland", "Shell_TrayWnd" };
         bool panelOverHome; // a panel was opened from the home screen, which is still behind it
 
@@ -2408,6 +2397,7 @@ namespace TabletHome
             if (active) { active = false; max.Leave(); }
             tap.Finish();
             scale.Finish();
+            taskbarHider.Finish();
             Exiting = true;
             winKey.Set(false);
             foreach (var h in hooks) Native.UnhookWinEvent(h);
@@ -2419,14 +2409,24 @@ namespace TabletHome
     static class Program
     {
         public static int CommandMessage;
+        public const string InstanceName = "TabletHome.SingleInstance", TaskbarMarker = "restore-taskbar.flag";
 
         // Optional commands for a running copy: /auto /tablet /desktop /exit
         [STAThread]
         static void Main(string[] args)
         {
+            if (args.Length == 2 && args[0] == "/guard")
+                TaskbarHider.Guard(args[1], System.IO.Path.Combine(System.IO.Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location), TaskbarMarker));
+            else Run(args);
+        }
+
+        // Apart from Main, so the guard does not load what only the screens need.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static void Run(string[] args)
+        {
             CommandMessage = Native.RegisterWindowMessage("TabletHome.Command");
             bool first;
-            using (new Mutex(true, "TabletHome.SingleInstance", out first))
+            using (new Mutex(true, InstanceName, out first))
             {
                 string a = args.Length > 0 ? args[0].TrimStart('/', '-').ToLowerInvariant() : "";
                 if (!first)

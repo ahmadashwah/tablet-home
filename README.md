@@ -12,8 +12,10 @@ Built for and tested on a Surface Pro 7.
   one tap away
 - Follows the keyboard: detach it for tablet mode, attach it for desktop mode
   (or choose a mode from the tray icon)
-- In tablet mode, replaces the Start menu: the Windows key and the taskbar's
-  Start button open Tablet Home
+- In tablet mode, replaces the Start menu: the Windows key and a swipe up from the
+  bottom edge open Tablet Home
+- Removes the taskbar in tablet mode and brings it back in desktop mode. A second,
+  small `TabletHome.exe` process brings it back if the app crashes
 - Pull down from the top-right corner for the Windows control panel
 - Raises the display scale to 225% in tablet mode and sets it to 200% in desktop
   mode, on built-in screens that offer both (can be turned off from the tray icon)

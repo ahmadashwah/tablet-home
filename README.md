@@ -41,7 +41,10 @@ Ctrl+Esc still opens the original Start menu.
 
 ## Build and run
 
-No installs are needed: it uses the C# compiler included in Windows.
+No installs are needed: it uses the C# compiler included in Windows. The trackpad
+gestures come from [mac-style-trackpad](https://github.com/ahmadashwah/mac-style-trackpad),
+a Git submodule in `trackpad/`. Clone with `--recurse-submodules`, or run
+`git submodule update --init` once.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
@@ -64,7 +67,8 @@ devices then get that version with **Check for updates**.
 
 ## Files
 
-- `TabletHome.cs`: all the source code
+- `TabletHome.cs`: the source code
+- `trackpad/`: the trackpad gestures, shared with a small app of their own
 - `app.manifest`: lets the app stay sharp when the display scale changes
 - `tests.cs`: automated checks
 - `release.ps1`: publishes a release

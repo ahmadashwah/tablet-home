@@ -110,8 +110,11 @@ windows are left out. Windows' own three-finger swipes are off meanwhile. The ru
 changes in the registry (`ThreeFingerSlideEnabled`) and broadcasts, so `PadSetting` calls the
 undocumented `GetSetting` in `SettingsHandlers_nt.dll`, which the Settings app uses; that works at
 once. It runs in a short second copy (`TabletHome.exe /trackpad off|on`). The choice to go back to is
-kept in `restore-trackpad.flag`. Tested with a simulated trackpad (`CreateSyntheticPointerDevice2`,
+kept in `%LOCALAPPDATA%\MacStyleTrackpad`. Tested with a simulated trackpad (`CreateSyntheticPointerDevice2`,
 type 5): slides, up, down, pinch, desktop mode and back.
+2026-12-29, the trackpad code moved to its own repository, `mac-style-trackpad`, with a small app
+(asked for by the operator). It is a submodule in `trackpad/`; `trackpad/Trackpad.cs` is compiled
+in. `PadOwner` lets Tablet Home go first when both run.
 Validation: checks passed for p1, p3 and p4 (see their shards); finger use not tested
 Audit: self-audit by the author, 1 round, closed; findings repaired in place. No
 independent auditor was used.

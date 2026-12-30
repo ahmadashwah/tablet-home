@@ -15,6 +15,8 @@ $out = Join-Path $env:TEMP ("TabletHomeRelease-" + [Guid]::NewGuid().ToString("N
 New-Item -ItemType Directory $out | Out-Null
 try {
     Copy-Item TabletHome.cs, app.manifest, build.ps1 $out
+    New-Item -ItemType Directory "$out\trackpad" | Out-Null
+    Copy-Item trackpad\Trackpad.cs "$out\trackpad"
     & powershell -NoProfile -ExecutionPolicy Bypass -File "$out\build.ps1"
     if ($LASTEXITCODE) { throw 'The build failed.' }
     gh release create "v$version" "$out\TabletHome.exe" --repo ahmadashwah/tablet-home --target (git rev-parse HEAD) --title "Tablet Home $version" --generate-notes

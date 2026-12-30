@@ -1,0 +1,4 @@
+[submodule "trackpad"]
+	path = trackpad
+	url = https://github.com/ahmadashwah/mac-style-trackpad.git
+	branch = main

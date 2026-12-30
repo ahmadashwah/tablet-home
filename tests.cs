@@ -165,6 +165,43 @@ namespace TabletHome
 
             True("trackpad gestures are on unless turned off", Reload("mode=Auto").MacPad && !SaveAndLoad(x => x.MacPad = false).MacPad);
 
+            // Where the pointer is, for how long: e at the edge, d on the Dock, o elsewhere. Gives whether the Dock is up after each.
+            Func<string, string> dockUp = delegate(string steps)
+            {
+                var d = new DockEdge(); long now = 1000; var said = new List<string>();
+                foreach (var step in steps.Split(' ')) { bool up = false; for (int ms = int.Parse(step.Substring(1)); ms >= 0; ms -= 50) up = d.Feed(step[0] == 'e', step[0] == 'd', now += 50); said.Add(up ? "up" : "-"); }
+                return string.Join(" ", said);
+            };
+            Same("Dock: comes up when the pointer rests at the edge, not when it passes", new[] { dockUp("e100"), dockUp("e400"), dockUp("e100 o50 e100") }, "-", "up", "- - -");
+            Same("Dock: stays while the pointer is on it, goes soon after", new[] { dockUp("e400 d9000 o100 d100 o500") }, "up up up up -");
+            var tapped = new DockEdge(); for (long ms = 0; ms <= 400; ms += 50) tapped.Feed(true, false, 1000 + ms);
+            bool wasUp = tapped.Open; tapped.Close(); for (long ms = 0; ms <= 900; ms += 50) tapped.Feed(true, false, 2000 + ms); bool again = tapped.Open;
+            tapped.Feed(false, false, 3000); for (long ms = 0; ms <= 400; ms += 50) tapped.Feed(true, false, 4000 + ms);
+            True("Dock: after a tap it only comes back once the pointer has left the edge", wasUp && !again && tapped.Open);
+
+            True("the Home button shows unless turned off", Reload("mode=Auto").NeedsButton && !SaveAndLoad(x => x.FloatButton = false).NeedsButton);
+            True("and comes back when the Windows key does not lead home", SaveAndLoad(x => { x.FloatButton = false; x.WinKey = false; }).NeedsButton);
+
+            var aw = new AppWatch(); bool early = aw.Take(1000); aw.Changed(1000); aw.Changed(2000);
+            Same("new apps: read again shortly after the last change and once more", new[] { early, aw.Take(4500), aw.Take(5000), aw.Take(5500), aw.Take(17000), aw.Take(90000) }.Select(x => x ? "yes" : "no"), "no", "no", "yes", "no", "yes", "no");
+
+            // Fingers land one by one, move by dx and dy, and lift one by one.
+            Func<int, double, double, int, string> two = delegate(int n, double dx, double dy, int ms)
+            {
+                var g = new PageSwipe(); var said = new List<string>(); double sum = 0; long now = 1000;
+                g.Began += () => said.Add("began"); g.Slid += v => sum += v; g.Released += v => said.Add((sum > 0 ? "right" : "left") + (Math.Abs(v) > 0.35 ? " fast" : " slow"));
+                Func<int, double, List<System.Windows.Point>> at = (count, p) => Enumerable.Range(0, count).Select(i => new System.Windows.Point(0.4 + i * 0.15 + dx * p, 0.3 + dy * p)).ToList();
+                for (int c = 1; c < n; c++) g.Feed(at(c, 0), now += 8);
+                for (int i = 0; i <= ms / 8; i++) g.Feed(at(n, i / (ms / 8.0)), now += 8);
+                for (int c = n - 1; c >= 0; c--) g.Feed(at(c, 1), now += 8);
+                return string.Join(" ", said) + (g.Idle ? "" : " not idle");
+            };
+            Same("pages: two fingers sideways", new[] { two(2, -0.3, 0.02, 200), two(2, 0.2, 0, 2000) }, "began left fast", "began right slow");
+            var late = new PageSwipe(); double lateSpeed = -1; late.Began += delegate { }; late.Slid += delegate { }; late.Released += v => lateSpeed = v;
+            for (int i = 0; i < 12; i++) late.Feed(Enumerable.Range(0, i < 8 ? 2 : 3).Select(n => new System.Windows.Point(0.3 + n * 0.1 + i * 0.01, 0.3)).ToList(), 1000 + i * 8);
+            Same("pages: a third finger that lands late turns no page", new[] { lateSpeed.ToString() }, "0");
+            Same("pages: one finger, three fingers, up and down, and a rest do nothing", new[] { two(1, 0.4, 0, 200), two(3, 0.4, 0, 200), two(2, 0.02, 0.3, 200), two(2, 0.005, 0, 400) }, "", "", "", "");
+
             Console.WriteLine(failed == 0 ? "All checks passed." : failed + " checks failed.");
             return failed == 0 ? 0 : 1;
         }

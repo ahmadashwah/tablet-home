@@ -9,8 +9,15 @@ Built for and tested on a Surface Pro 7.
 - Hold the wallpaper to edit the home screen: drag apps to move them, tap a badge to hide
   one, take it out of the Dock or open Windows' list to uninstall it, and tap **Done**.
   Search still finds hidden apps
+- Shows the apps from Windows' own list. Newly installed ones appear by themselves
 - Opens apps with one tap and maximizes them
 - The Dock also shows the apps that are open; hold one to pick a window or close it
+- A round Home button floats over apps. Turn it off with **Show floating Home button**
+  in the tray icon's menu; it stays while the Windows key option is off
+- In an app, rest the pointer at the bottom edge and the Dock slides up over it
+- On the home screen, two fingers left or right on the trackpad change the page. A mouse
+  wheel does too
+- Right-click an icon for its menu, on the home screen and in the Dock, also over an app
 - Pinning an app to the taskbar adds it to the Dock, and unpinning it takes it out. The
   Dock holds up to 8 apps; changes in the Dock do not change the taskbar
 - Weather, keyboard language, taskbar icons, Quick Settings and notifications are

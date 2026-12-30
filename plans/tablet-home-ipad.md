@@ -89,7 +89,7 @@ forward, because it probably asks something. Checked with simulated touch; not w
 finger or an upright screen.
 2026-12-27, edit mode (asked for by the operator): hold an empty place on the pages. Icons wiggle,
 move without a hold, and have a badge that asks: hide (from the Dock: back to the pages), or open
-Windows' list of installed apps. The app list is read again for 30 minutes after that. A link to the
+Windows' list of installed apps. A link to the
 page of one Store app only opened the same list. Ends with Done, a tap on the wallpaper, Esc, search, the app switcher or going home. Checked
 with simulated touch in a separate window; not with a real finger.
 2026-12-27, Dock follows taskbar pins (asked for by the operator): read from the `Favorites` value of
@@ -115,6 +115,20 @@ type 5): slides, up, down, pinch, desktop mode and back.
 2026-12-29, the trackpad code moved to its own repository, `mac-style-trackpad`, with a small app
 (asked for by the operator). It is a submodule in `trackpad/`; `trackpad/Trackpad.cs` is compiled
 in. `PadOwner` lets Tablet Home go first when both run.
+2026-12-29, Dock over apps (asked for by the operator), tablet mode only: `SlideDock` comes up after
+the pointer rested 250 ms at the bottom edge and goes 350 ms after it left. It never takes the focus,
+and stays away while a finger is used, because Windows then hides the pointer. A short swipe up for
+the same Dock is still to do. Checked with a simulated pointer.
+2026-12-29, the floating Home button is optional (`homebutton=off`), on by default. It shows anyway
+while "Windows key and Start open Tablet Home" is off, because a swipe up opens Start then.
+2026-12-29, installed and removed apps show by themselves: `AppWatch` watches both Start menu folders
+and `%LOCALAPPDATA%\Packages`, and has the list read again 3 and 15 s after the last change.
+2026-12-30, right click opens the icon menu (asked for by the operator), where a finger holds. Both
+menus come from `Controller.MenuFor`. In `SlideDock` it is a popup above the icon that keeps the Dock
+up until something is chosen or clicked elsewhere.
+2026-12-30, two fingers sideways on the trackpad change the page, up and down no longer do (asked for
+by the operator). `PagePad` reads the trackpad itself, also with the Mac gestures off, because wheel
+messages go on after the fingers lift and look the same as those of a mouse wheel, which still works.
 Validation: checks passed for p1, p3 and p4 (see their shards); finger use not tested
 Audit: self-audit by the author, 1 round, closed; findings repaired in place. No
 independent auditor was used.

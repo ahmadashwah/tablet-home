@@ -23,7 +23,7 @@ using WF = System.Windows.Forms;
 
 [assembly: TargetFramework(".NETFramework,Version=v4.8", FrameworkDisplayName = ".NET Framework 4.8")]
 // Raise this for each release; release.ps1 publishes it under the same number.
-[assembly: System.Reflection.AssemblyVersion("1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.1.0")]
 
 namespace TabletHome
 {

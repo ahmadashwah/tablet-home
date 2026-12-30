@@ -22,6 +22,10 @@ Built for and tested on a Surface Pro 7.
 - Swipe up and hold for the app switcher: live pictures of the open windows, without
   Windows' desktops. Tap one to open it, swipe it up or tap its cross to close it.
   Holding the round Home button and **Open apps** in the top bar open it too
+- Trackpad gestures like on a Mac, in tablet mode: three fingers left or right slide
+  between the home screen and the open apps, up shows all windows, down those of the
+  current app, and a pinch with thumb and three fingers goes home. Windows' own
+  three-finger swipes are off meanwhile (can be turned off from the tray icon)
 - Removes the taskbar in tablet mode and brings it back in desktop mode. A second,
   small `TabletHome.exe` process brings it back if the app crashes
 - Pull down from the top-right corner for the Windows control panel

@@ -82,6 +82,7 @@ namespace TabletHome
         [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr h);
         [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr h, IntPtr dc);
         [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out int v, int size);
+        [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int a, out RECT v, int size);
         [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr h);
         [DllImport("gdi32.dll")] public static extern int GetDIBits(IntPtr dc, IntPtr bmp, uint start, uint lines, byte[] bits, ref BITMAPINFOHEADER bi, uint usage);
         [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
@@ -362,6 +363,7 @@ namespace TabletHome
         public bool FirstRun = true;
         public bool Bigger = true; // raise the display scale in tablet mode
         public bool WinKey = true; // the Windows key and Start button open this home screen
+        public bool MacPad = true; // trackpad gestures like on a Mac
 
         public Settings(string p)
         {
@@ -378,6 +380,7 @@ namespace TabletHome
                 else if (k == "dock") Dock.Add(v);
                 else if (k == "pins") Pins = v.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries).ToList();
                 else if (k == "winkey") WinKey = v != "off";
+                else if (k == "macpad") MacPad = v != "off";
                 else if (k == "scale") Bigger = v != "off";
                 else if (k == "hide") Hidden.Add(v);
                 else if (k == "show") Shown.Add(v);
@@ -408,6 +411,7 @@ namespace TabletHome
             l.Add("floatY=" + FloatY.ToString(System.Globalization.CultureInfo.InvariantCulture));
             if (!WinKey) l.Add("winkey=off");
             if (!Bigger) l.Add("scale=off");
+            if (!MacPad) l.Add("macpad=off");
             l.AddRange(Dock.Select(x => "dock=" + x));
             if (Pins != null) l.Add("pins=" + string.Join("|", Pins));
             l.AddRange(Hidden.Select(x => "hide=" + x));
@@ -590,6 +594,102 @@ namespace TabletHome
         }
     }
 
+    // Turns off what Windows does with three fingers on the trackpad while this app uses them. Windows
+    // does not notice a change in the registry, so this goes through the part behind its Settings app.
+    // That part is undocumented, so a short second copy of this program calls it.
+    class PadSetting
+    {
+        public const string Command = "/trackpad";
+        const string Marker = "restore-trackpad.flag", Setting = "SystemSettings_Input_Touch_ThreeFingerSlideEnabled";
+        readonly string dir;
+        volatile bool wanted; int asked;
+        public PadSetting(string folder) { dir = folder; }
+
+        // One at a time, and on until it has done what was asked last.
+        public void Request(bool off)
+        {
+            wanted = off;
+            if (Interlocked.Increment(ref asked) > 1) return;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                int n;
+                do { n = Thread.VolatileRead(ref asked); Sync(); } while (Interlocked.CompareExchange(ref asked, 0, n) != n);
+            });
+        }
+        public void Finish() { wanted = false; Sync(); }
+
+        void Sync()
+        {
+            lock (this)
+            {
+                bool off = wanted;
+                if (off == File.Exists(System.IO.Path.Combine(dir, Marker))) return; // the marker says it is off because of this app
+                try
+                {
+                    var i = new System.Diagnostics.ProcessStartInfo(System.Reflection.Assembly.GetExecutingAssembly().Location, Command + (off ? " off" : " on")) { UseShellExecute = false };
+                    using (var p = System.Diagnostics.Process.Start(i)) if (!p.WaitForExit(8000)) p.Kill();
+                }
+                catch (InvalidOperationException) { } // ended just now
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+        }
+
+        // The rest runs in the second copy.
+        [DllImport("combase.dll", CharSet = CharSet.Unicode)] static extern int WindowsCreateString(string s, int length, out IntPtr text);
+        [DllImport("combase.dll")] static extern IntPtr WindowsGetStringRawBuffer(IntPtr text, out uint length);
+        [DllImport("combase.dll")] static extern int RoInitialize(int type);
+        [DllImport("SettingsHandlers_nt.dll")] static extern int GetSetting(IntPtr id, out IntPtr item, IntPtr unused);
+        delegate int GetNamed(IntPtr self, IntPtr name, out IntPtr value);
+        delegate int SetNamed(IntPtr self, IntPtr name, IntPtr value);
+        delegate int GetAt(IntPtr self, uint i, out IntPtr value);
+        delegate int GetSize(IntPtr self, out uint n);
+        delegate int GetText(IntPtr self, out IntPtr text);
+
+        static T Slot<T>(IntPtr o, int i) { return (T)(object)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(Marshal.ReadIntPtr(o), i * IntPtr.Size), typeof(T)); }
+        static IntPtr Text(string s) { IntPtr h; WindowsCreateString(s, s.Length, out h); return h; }
+
+        // The text in a boxed value, or null.
+        static string Read(IntPtr box)
+        {
+            IntPtr v, text; uint n; Guid iid = new Guid("4BD682DD-7554-40E9-9A9B-82654EDE7E62"); // IPropertyValue
+            if (box == IntPtr.Zero || Marshal.QueryInterface(box, ref iid, out v) != 0 || Slot<GetText>(v, 19)(v, out text) != 0) return null;
+            return text == IntPtr.Zero ? "" : Marshal.PtrToStringUni(WindowsGetStringRawBuffer(text, out n), (int)n);
+        }
+
+        static string Current(IntPtr item) { IntPtr v; return Slot<GetNamed>(item, 13)(item, Text("Value"), out v) == 0 ? Read(v) : null; }
+
+        static T Until<T>(Func<T> get, Func<T, bool> good)
+        {
+            T x = get();
+            for (int i = 0; i < 40 && !good(x); i++) { Thread.Sleep(50); x = get(); }
+            return x;
+        }
+
+        public static void Run(string dir, bool off)
+        {
+            string marker = System.IO.Path.Combine(dir, Marker);
+            if (off == File.Exists(marker)) return;
+            RoInitialize(1);
+            IntPtr item, list, v; uint count;
+            if (GetSetting(Text(Setting), out item, IntPtr.Zero) != 0 || item == IntPtr.Zero) return;
+            string now = Until(() => Current(item), x => !string.IsNullOrEmpty(x)); // it loads by itself
+            Guid vector = new Guid("B32BDCA4-5E52-5B27-BC5D-D66A1A268C2A"); // a list of objects
+            if (string.IsNullOrEmpty(now) || Slot<GetNamed>(item, 13)(item, Text("PossibleValues"), out v) != 0 || v == IntPtr.Zero || Marshal.QueryInterface(v, ref vector, out list) != 0) return;
+            // In the language of Windows. The first is "Nothing", the second what Windows starts with.
+            var names = new List<string>(); var boxes = new List<IntPtr>();
+            Slot<GetSize>(list, 7)(list, out count);
+            for (uint i = 0; i < count; i++) { IntPtr b; if (Slot<GetAt>(list, 6)(list, i, out b) == 0) { names.Add(Read(b)); boxes.Add(b); } }
+            if (boxes.Count < 2) return;
+            int to = 0;
+            if (off) { if (now == names[0]) return; File.WriteAllText(marker, now); }
+            else { to = names.IndexOf(File.ReadAllText(marker)); if (to < 0) to = 1; }
+            Slot<SetNamed>(item, 14)(item, Text("Value"), boxes[to]);
+            bool done = Until(() => Current(item), x => x == names[to]) == names[to];
+            Thread.Sleep(300); // it passes the change on in the background
+            if (off ? !done : done) File.Delete(marker);
+        }
+    }
+
     // Makes everything on the built-in screen bigger in tablet mode. Windows has no official way to
     // do this, so when it refuses, the scale simply stays as it is.
     class DisplayScale
@@ -757,6 +857,7 @@ namespace TabletHome
             new TaskbarHider(markerPath).Finish();
             StartHider.Set(false);
             IconDrop.ShowWhole();
+            new PadSetting(System.IO.Path.GetDirectoryName(markerPath)).Finish();
         }
 
         public static void StartGuard()
@@ -962,6 +1063,82 @@ namespace TabletHome
         public void Done() { done = true; }
     }
 
+    // Puts together what a trackpad tells about one moment. Some send only a few fingers at a time:
+    // the first report then says how many there are, and the following ones say 0.
+    class PadFrame
+    {
+        int left; readonly List<Point> all = new List<Point>();
+
+        // "slots" has null for a finger that was just lifted. Null until everything is in.
+        public List<Point> Take(int announced, IList<Point?> slots)
+        {
+            if (announced > 0) { left = announced; all.Clear(); }
+            else if (left == 0) all.Clear();
+            int n = Math.Min(left, slots.Count);
+            for (int i = 0; i < n; i++) if (slots[i] != null) all.Add(slots[i].Value);
+            left -= n;
+            return left > 0 && n > 0 ? null : all;
+        }
+        public void Skip() { left = 0; }
+    }
+
+    enum PadMove { None, Slide, Up, Down, Pinch }
+
+    // Tells what three or more fingers do on the trackpad. Distances are parts of its width.
+    class PadGesture
+    {
+        const double Start = 0.025, Flip = 0.06;
+        bool done, sliding; int fingers; double x0, y0, size0, lastX;
+        readonly Queue<KeyValuePair<long, double>> trail = new Queue<KeyValuePair<long, double>>();
+
+        public event Action<PadMove> Moved;     // once for each gesture, also when a slide begins
+        public event Action<double> Slid;       // how far to the right since the last time
+        public event Action<double> Released;   // speed to the right, in trackpad widths a second
+        public bool Idle { get { return !done && fingers == 0; } }
+        public bool Sliding { get { return sliding; } }
+
+        public void Feed(IList<Point> p, long now)
+        {
+            double x = 0, y = 0, size = 0;
+            foreach (var q in p) { x += q.X / p.Count; y += q.Y / p.Count; }
+            foreach (var q in p) size += Math.Sqrt((q.X - x) * (q.X - x) + (q.Y - y) * (q.Y - y)) / p.Count;
+            if (sliding)
+            {
+                // Fingers lift one after another, which moves the middle. So the first one ends it.
+                if (p.Count != 3) { Release(now); done = p.Count > 0; fingers = 0; return; }
+                trail.Enqueue(new KeyValuePair<long, double>(now, x));
+                while (now - trail.Peek().Key > 80) trail.Dequeue();
+                Slid(x - lastX); lastX = x;
+                return;
+            }
+            if (p.Count == 0) { done = false; fingers = 0; return; }
+            if (done) return;
+            if (p.Count != fingers) { fingers = p.Count; x0 = x; y0 = y; size0 = size; return; } // still coming down
+            double dx = x - x0, dy = y - y0;
+            if (fingers == 3)
+            {
+                if (Math.Abs(dx) > Start && Math.Abs(dx) > Math.Abs(dy) * 1.3)
+                {
+                    sliding = true; lastX = x; trail.Clear(); trail.Enqueue(new KeyValuePair<long, double>(now, x));
+                    Moved(PadMove.Slide);
+                }
+                else if (Math.Abs(dy) > Flip && Math.Abs(dy) > Math.Abs(dx)) { done = true; Moved(dy < 0 ? PadMove.Up : PadMove.Down); }
+            }
+            // Thumb and three fingers together or apart. Both lead to the home screen, which is desktop and app list in one.
+            else if (fingers > 3 && size0 > 0.04 && (size < size0 * 0.7 || size > size0 * 1.45)) { done = true; Moved(PadMove.Pinch); }
+        }
+
+        void Release(long now)
+        {
+            sliding = false;
+            var first = trail.Peek(); double s = (now - first.Key) / 1000.0;
+            Released(s > 0.005 ? (lastX - first.Value) / s : 0);
+        }
+
+        // Also ends a slide when the trackpad is taken away.
+        public void Stop(long now) { if (sliding) Release(now); done = false; fingers = 0; }
+    }
+
     // Follows the finger by reading the touch screen itself. During a swipe from the bottom edge
     // Windows keeps the touch to itself, so no window hears about it in the normal way.
     class TouchReader
@@ -980,29 +1157,40 @@ namespace TabletHome
         [DllImport("hid.dll")] static extern int HidP_GetUsages(int type, ushort page, ushort link, [Out] ushort[] u, ref uint n, byte[] pre, byte[] report, uint size);
         const int Good = 0x110000;
 
-        class Screen { public byte[] Pre; public ushort[] Fingers; public double Height; }
+        class Screen { public byte[] Pre; public ushort[] Fingers; public double Height; public bool Pad; }
         readonly Dictionary<IntPtr, Screen> screens = new Dictionary<IntPtr, Screen>();
         readonly HoldWatch watch = new HoldWatch();
         readonly DispatcherTimer timer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(40) };
+
+        public readonly PadGesture Pad = new PadGesture();
+        readonly PadFrame frame = new PadFrame(); long padSeen;
 
         // "held" gets the moment the finger came down, and answers whether the hold was used.
         public TouchReader(Func<long, bool> held)
         {
             timer.Tick += delegate
             {
-                if (!watch.Down) { timer.Stop(); return; }
+                // Fingers are reported all the time. When that ends, the trackpad was taken away.
+                if (Pad.Sliding && Now - padSeen > 700) Pad.Stop(Now);
+                if (!watch.Down && !Pad.Sliding) { timer.Stop(); return; }
                 if (watch.Held(Now) && held(watch.Since)) watch.Done();
             };
         }
 
         public static long Now { get { return DateTime.UtcNow.Ticks / TimeSpan.TicksPerMillisecond; } }
 
-        public void Set(bool on, IntPtr target)
+        public void Set(bool on, bool pad, IntPtr target)
         {
-            // Touch screens, also while another program is in front; or no longer.
-            RegisterRawInputDevices(new[] { new DEVICE { page = 13, usage = 4, flags = on ? 0x100u : 1u, target = on ? target : IntPtr.Zero } }, 1, (uint)Marshal.SizeOf(typeof(DEVICE)));
+            Listen(4, on, target); Listen(5, on && pad, target);
             screens.Clear();
             if (!on) { watch.Feed(0, 0, 0, Now); timer.Stop(); }
+            if (!on || !pad) Pad.Stop(Now);
+        }
+
+        // Touch screens (4) or trackpads (5), also while another program is in front; or no longer.
+        static void Listen(ushort what, bool on, IntPtr target)
+        {
+            RegisterRawInputDevices(new[] { new DEVICE { page = 13, usage = what, flags = on ? 0x100u : 1u, target = on ? target : IntPtr.Zero } }, 1, (uint)Marshal.SizeOf(typeof(DEVICE)));
         }
 
         public void Read(IntPtr input)
@@ -1020,20 +1208,38 @@ namespace TabletHome
                 Array.Copy(b, (int)header + 8 + i * length, r, 0, length);
                 Report(s, r);
             }
-            if (watch.Down && !timer.IsEnabled) timer.Start();
+            if ((watch.Down || Pad.Sliding) && !timer.IsEnabled) timer.Start();
         }
 
         void Report(Screen s, byte[] r)
         {
             int fingers = 0; double fx = 0, fy = 0; bool known = false;
+            List<Point?> slots = null; uint down = (uint)s.Fingers.Length;
+            if (s.Pad)
+            {
+                uint told;
+                if (HidP_GetUsageValue(0, 13, 0, 0x54, out told, s.Pre, r, (uint)r.Length) == Good) down = told;
+                if (Pad.Idle && down > 0 && down < 3) { frame.Skip(); return; } // most of the time: a finger that moves the pointer
+                slots = new List<Point?>();
+            }
             foreach (ushort link in s.Fingers)
             {
                 var u = new ushort[16]; uint n = 16, x, y;
                 if (HidP_GetUsages(0, 13, link, u, ref n, s.Pre, r, (uint)r.Length) != Good) continue;
                 known = true;
+                if (s.Pad) slots.Add(null);
                 if (Array.IndexOf(u, (ushort)0x42, 0, (int)n) < 0) continue; // not touching
                 if (HidP_GetUsageValue(0, 1, link, 0x30, out x, s.Pre, r, (uint)r.Length) != Good || HidP_GetUsageValue(0, 1, link, 0x31, out y, s.Pre, r, (uint)r.Length) != Good) continue;
+                if (s.Pad) slots[slots.Count - 1] = new Point(x / s.Height, y / s.Height);
                 if (fingers++ == 0) { fx = x / s.Height; fy = y / s.Height; }
+            }
+            if (s.Pad)
+            {
+                if (!known) return;
+                padSeen = Now;
+                var all = frame.Take((int)down, slots);
+                if (all != null) Pad.Feed(all, Now);
+                return;
             }
             if (known) watch.Feed(fingers, fx, fy, Now); // other kinds of reports say nothing about fingers
         }
@@ -1052,6 +1258,13 @@ namespace TabletHome
             if (HidP_GetValueCaps(0, caps, ref count, pre) != Good) return null;
             var ys = caps.Take(count).Where(c => c.page == 1 && c.usage == 0x31 && c.max > 0).ToList(); // one for each finger
             if (ys.Count == 0) return null;
+            var info = new byte[32]; info[0] = 32; n = 32;
+            GetRawInputDeviceInfo(device, 0x2000000b, info, ref n);
+            if (BitConverter.ToUInt16(info, 22) == 5)
+            {
+                var wide = caps.Take(count).FirstOrDefault(c => c.page == 1 && c.usage == 0x30 && c.max > 0);
+                return wide.max == 0 ? null : screens[device] = new Screen { Pre = pre, Fingers = ys.Select(c => c.link).Distinct().ToArray(), Height = wide.max, Pad = true };
+            }
             // Touches made by programs, such as a remote desktop, come in pixels whatever the range says.
             n = 0; GetRawInputDeviceInfo(device, 0x20000007, null, ref n);
             var name = new byte[n * 2 + 2]; GetRawInputDeviceInfo(device, 0x20000007, name, ref n);
@@ -1085,7 +1298,7 @@ namespace TabletHome
         readonly StackPanel dots = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, 26), Height = 10 };
         readonly StackPanel none = new StackPanel { VerticalAlignment = VerticalAlignment.Center, IsHitTestVisible = false };
         readonly DispatcherTimer watch = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) }, slide = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(15) };
-        int page, pages = 1; DateTime? leaving;
+        int page, pages = 1; DateTime? leaving; string only;
         bool down, dragging, vertical; Point start; double startShift; Card held; bool onCross;
 
         public bool IsOpen { get { return Visibility == Visibility.Visible; } }
@@ -1114,9 +1327,11 @@ namespace TabletHome
             MouseWheel += delegate(object s, MouseWheelEventArgs e) { e.Handled = true; if (!down) GoTo(page + (e.Delta < 0 ? 1 : -1)); };
         }
 
-        public void Open()
+        // All windows, or those of one app.
+        public void Open(string app)
         {
             Close();
+            only = app;
             Visibility = Visibility.Visible;
             page = 0; shift.X = 0;
             Refresh();
@@ -1144,6 +1359,7 @@ namespace TabletHome
             // Still there a while after it was told to close: it probably asks something, such as to save.
             var asks = cards.FirstOrDefault(c => c.Asked != null && (DateTime.UtcNow - c.Asked.Value).TotalMilliseconds > 1500);
             var open = ctl.OpenWindows();
+            if (only != null) open = open.Where(w => ctl.AppOf(w).Id == only).ToList();
             if (asks != null && open.Contains(asks.Window)) { asks.Asked = null; Leave(asks); return; }
             bool changed = false;
             foreach (var c in cards.ToList())
@@ -2132,6 +2348,16 @@ namespace TabletHome
             ComeForward();
         }
 
+        public Brush Picture { get { return root.Background; } }
+
+        // Below the apps, so that there is a picture of it.
+        public void ShowBehind()
+        {
+            ShowActivated = false; Show(); ShowActivated = true;
+            FitToScreen();
+            Native.SetWindowPos(Handle, new IntPtr(1), 0, 0, 0, 0, 0x13);
+        }
+
         // Brings the home screen to the front as it is.
         public void ComeForward()
         {
@@ -2148,14 +2374,14 @@ namespace TabletHome
         public bool SwitcherOpen { get { return switcher.IsOpen; } }
         public bool Editing { get { return editing; } }
         public void MovedOn() { switcher.Close(); EndEdit(); }
-        public void OpenSwitcher()
+        public void OpenSwitcher(string app)
         {
             if (pressed) CancelPress();
             EndEdit();
             overlay.Visibility = Visibility.Collapsed;
             if (search.Text != "") search.Text = "";
             root.Focus();
-            switcher.Open();
+            switcher.Open(app);
         }
 
         public void FitToScreen()
@@ -2502,6 +2728,142 @@ namespace TabletHome
         }
     }
 
+    // The home screen and the open apps next to each other, like the spaces on a Mac. Shown only while
+    // the screen slides: it lies over everything with live pictures of the windows.
+    class SpaceSlider : Window
+    {
+        const double Gain = 2.4, Gap = 0.02, SlideMs = 260; // screens for a trackpad width; space between, in screens
+        readonly Controller ctl;
+        readonly DispatcherTimer t = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(8) };
+        readonly System.Diagnostics.Stopwatch clock = new System.Diagnostics.Stopwatch();
+        List<IntPtr> spaces = new List<IntPtr>(); readonly List<IntPtr> pictures = new List<IntPtr>(); readonly List<Native.RECT> places = new List<Native.RECT>();
+        System.Drawing.Rectangle screen;
+        int from, at; double pos, start; bool open, held, arrived; // "at" is where it stands or goes to
+
+        public SpaceSlider(Controller c)
+        {
+            ctl = c;
+            Title = "Tablet Home slider"; WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; ShowInTaskbar = false; ShowActivated = false; IsHitTestVisible = false;
+            Background = Brushes.Black; Left = -30000; Top = 0; Width = 400; Height = 300;
+            SourceInitialized += delegate { Native.SetWindowLong(Handle, -20, Native.GetWindowLong(Handle, -20) | 0x80 | 0x08000000); };
+            Closing += delegate(object s, System.ComponentModel.CancelEventArgs e) { e.Cancel = !ctl.Exiting; };
+            t.Tick += delegate { Step(); };
+        }
+
+        IntPtr Handle { get { return new WindowInteropHelper(this).Handle; } }
+        public bool IsOpen { get { return open; } }
+
+        // Drawn out of sight beforehand, so there is no empty window to see when a slide begins.
+        public void Ready(Brush wallpaper, bool on)
+        {
+            if (!on) { Finish(); Hide(); return; }
+            Background = wallpaper;
+            if (!IsVisible) Show();
+            screen = WF.Screen.PrimaryScreen.Bounds;
+            Native.SetWindowPos(Handle, IntPtr.Zero, -30000, 0, screen.Width, screen.Height, 0x14);
+        }
+
+        public void Begin(List<IntPtr> row, int current)
+        {
+            held = true; t.Stop();
+            if (open) { from = at; arrived = false; return; } // a new swipe before the last one came to rest
+            spaces = row; from = at = current; pos = current; arrived = false;
+            screen = WF.Screen.PrimaryScreen.Bounds;
+            foreach (var h in row)
+            {
+                IntPtr id; Native.RECT r;
+                if (Thumbnail.Register(Handle, h, out id) != 0) id = IntPtr.Zero;
+                if (Native.DwmGetWindowAttribute(h, 9, out r, 16) != 0) Native.GetWindowRect(h, out r); // what is visible of it
+                pictures.Add(id); places.Add(r);
+            }
+            Place();
+            open = true;
+            Native.SetWindowPos(Handle, new IntPtr(-1), screen.Left, screen.Top, screen.Width, screen.Height, 0x50); // on top, not activated
+        }
+
+        // Fingers to the left bring the next space, as if they push the screen.
+        public void Move(double dx)
+        {
+            if (!open || !held) return;
+            double by = -dx * Gain, to = pos + by;
+            if (to < 0 || to > spaces.Count - 1) by /= 3; // nothing there
+            pos = Math.Max(from - 1, Math.Min(from + 1, pos + by));
+            Place();
+        }
+
+        // Far enough or fast enough goes on to the next space, otherwise back.
+        public static int Target(int from, double pos, double speed, int count)
+        {
+            double off = pos - from; int to = from;
+            if (Math.Abs(speed) > 0.35 && Math.Sign(speed) == Math.Sign(off)) to += Math.Sign(off);
+            else if (Math.Abs(off) > 0.5 && !(Math.Abs(speed) > 0.35)) to += Math.Sign(off);
+            return Math.Max(0, Math.Min(count - 1, to));
+        }
+
+        public void Release(double speed)
+        {
+            if (!open || !held) return;
+            held = false;
+            at = Target(from, pos, -speed, spaces.Count);
+            start = pos; clock.Restart(); t.Start();
+        }
+
+        void Step()
+        {
+            double p = clock.ElapsedMilliseconds / SlideMs;
+            if (!arrived && p < 1) { pos = at + (start - at) * Math.Pow(1 - p, 3); Place(); return; }
+            if (!arrived)
+            {
+                arrived = true; pos = at; Place();
+                ctl.Arrive(spaces[at]);
+                clock.Restart();
+                return;
+            }
+            // Stays until the window is really in front.
+            long wait = clock.ElapsedMilliseconds;
+            if (wait < 60 || (Native.GetForegroundWindow() != spaces[at] && wait < 800)) return;
+            Finish();
+        }
+
+        // Goes where it was heading at once, because something else is about to happen.
+        public void Land()
+        {
+            if (!open) return;
+            if (!arrived) ctl.Arrive(spaces[at]);
+            Finish();
+        }
+
+        void Finish()
+        {
+            t.Stop(); held = false;
+            if (!open) return;
+            open = false;
+            Native.SetWindowPos(Handle, new IntPtr(-2), -30000, 0, 0, 0, 0x11);
+            foreach (var id in pictures) if (id != IntPtr.Zero) Thumbnail.Unregister(id);
+            pictures.Clear(); places.Clear();
+        }
+
+        void Place()
+        {
+            for (int i = 0; i < pictures.Count; i++)
+            {
+                if (pictures[i] == IntPtr.Zero) continue;
+                double away = i - pos; var r = places[i];
+                int dx = (int)Math.Round(away * (1 + Gap) * screen.Width) - screen.Left;
+                Thumbnail.Show(pictures[i], Math.Abs(away) < 1, new Native.RECT { left = r.left + dx, right = r.right + dx, top = r.top - screen.Top, bottom = r.bottom - screen.Top });
+            }
+        }
+    }
+
+    static class Thumbnail
+    {
+        [StructLayout(LayoutKind.Sequential, Pack = 1)] struct PROPS { public int flags; public Native.RECT to, from; public byte opacity; public int visible, clientOnly; }
+        [DllImport("dwmapi.dll", EntryPoint = "DwmRegisterThumbnail")] public static extern int Register(IntPtr to, IntPtr from, out IntPtr id);
+        [DllImport("dwmapi.dll", EntryPoint = "DwmUnregisterThumbnail")] public static extern int Unregister(IntPtr id);
+        [DllImport("dwmapi.dll")] static extern int DwmUpdateThumbnailProperties(IntPtr id, ref PROPS p);
+        public static void Show(IntPtr id, bool on, Native.RECT to) { var p = new PROPS { flags = 1 | 4 | 8, visible = on ? 1 : 0, opacity = 255, to = to }; DwmUpdateThumbnailProperties(id, ref p); }
+    }
+
     // Lets Windows' panel of hidden taskbar icons roll down from the button that was tapped. Windows
     // opens it at the taskbar, so it gets an empty shape until it is in place.
     class IconDrop
@@ -2733,6 +3095,7 @@ namespace TabletHome
         readonly List<IntPtr> hooks = new List<IntPtr>();
         readonly HwndSource messages;
         readonly TouchReader touch;
+        readonly SpaceSlider slider; readonly PadSetting padSetting;
         readonly string startupLink = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup), "TabletHome.lnk");
         bool active, lastSlate, loading;
         int slateStable;
@@ -2748,9 +3111,11 @@ namespace TabletHome
             home = new HomeWindow(this);
             button = new FloatButton(this);
             corner = new CornerStrip(this);
+            slider = new SpaceSlider(this);
+            padSetting = new PadSetting(dir);
             // Before any events come in: one that arrives while a window is being created would try to
             // create it again, which ends the program.
-            foreach (var win in new Window[] { home, button, corner }) new WindowInteropHelper(win).EnsureHandle();
+            foreach (var win in new Window[] { home, button, corner, slider }) new WindowInteropHelper(win).EnsureHandle();
             taskbarHider = new TaskbarHider(System.IO.Path.Combine(dir, Program.TaskbarMarker));
             taskbarReader = new TaskbarReader(delegate(TaskbarState s) { Taskbar = s; home.TaskbarChanged(); });
             winKey = new WinKeyWatcher(delegate { if (active) HomeOrBack(); });
@@ -2766,6 +3131,9 @@ namespace TabletHome
             messages = new HwndSource(p);
             messages.AddHook(OnMessage);
             touch = new TouchReader(HeldFromEdge);
+            touch.Pad.Moved += PadMoved;
+            touch.Pad.Slid += delegate(double dx) { slider.Move(dx); };
+            touch.Pad.Released += delegate(double speed) { slider.Release(speed); };
 
             proc = OnWinEvent;
             hooks.Add(Native.SetWinEventHook(3, 3, IntPtr.Zero, proc, 0, 0, 2));           // foreground
@@ -2785,7 +3153,7 @@ namespace TabletHome
             corner.DpiChanged += delegate { home.Dispatcher.BeginInvoke(new Action(FitWindows)); };
             home.Prepare();
             Apply();
-            if (!active) { scale.Request(false); taskbarHider.Request(false); startHider.Request(false); } // left over from a crash
+            if (!active) { scale.Request(false); taskbarHider.Request(false); startHider.Request(false); padSetting.Request(false); } // left over from a crash
         }
 
         void FitWindows()
@@ -2793,6 +3161,52 @@ namespace TabletHome
             if (!active) return;
             if (home.IsVisible) home.FitToScreen();
             button.Place(); UpdateButton();
+            slider.Ready(home.Picture, Set.MacPad);
+        }
+
+        void UsePad()
+        {
+            bool on = active && Set.MacPad;
+            touch.Set(active, on, messages.Handle);
+            padSetting.Request(on);
+            slider.Ready(home.Picture, on);
+        }
+
+        readonly List<IntPtr> row = new List<IntPtr>(); // the home screen, then the apps in the order they were opened
+
+        void PadMoved(PadMove m)
+        {
+            if (!active) return;
+            if (m != PadMove.Slide) slider.Land();
+            IntPtr front = Native.GetForegroundWindow();
+            bool atHome = home.IsVisible && front == home.Handle;
+            if (m == PadMove.Pinch) { GoHome(); return; }
+            if (m == PadMove.Up) { if (!home.SwitcherOpen) ShowSwitcher(); return; }
+            if (m == PadMove.Down)
+            {
+                if (home.SwitcherOpen) home.MovedOn();
+                else if (!atHome && OpenWindows().Contains(front)) ShowSwitcher(AppOf(front).Id);
+                return;
+            }
+            if (atHome && home.SwitcherOpen) return;
+            if (!slider.IsOpen)
+            {
+                var open = OpenWindows().Where(h => !Native.IsIconic(h)).ToList();
+                row.RemoveAll(h => !open.Contains(h));
+                for (int i = open.Count - 1; i >= 0; i--) if (!row.Contains(open[i])) row.Add(open[i]); // the newest is in front
+            }
+            var all = new List<IntPtr> { home.Handle }; all.AddRange(row);
+            int now = atHome ? 0 : all.IndexOf(front);
+            if (now < 0 && !slider.IsOpen) return; // a menu or panel of Windows
+            if (!home.IsVisible) home.ShowBehind();
+            slider.Begin(all, now);
+        }
+
+        // The slide came to rest on this window.
+        public void Arrive(IntPtr h)
+        {
+            if (Native.GetForegroundWindow() == h) return;
+            if (h == home.Handle) GoHome(); else if (Native.IsWindow(h)) SwitchTo(h); else GoHome();
         }
 
         // Windows reports 0 here when the keyboard is detached or folded behind the screen.
@@ -2842,7 +3256,7 @@ namespace TabletHome
             if (want == active) return;
             active = want;
             winKey.Set(active && Set.WinKey); taskbarReader.On = active;
-            touch.Set(active, messages.Handle);
+            UsePad();
             if (want)
             {
                 if (!guarded) { guarded = true; TaskbarHider.StartGuard(); }
@@ -2852,6 +3266,7 @@ namespace TabletHome
                 max.Enter();
                 button.Place();
                 home.RefreshWallpaper();
+                UsePad(); // with the wallpaper of now
                 LoadApps();
                 // Let the maximizing settle so the home screen ends up in front.
                 var d = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(350) };
@@ -3279,11 +3694,12 @@ namespace TabletHome
             return true;
         }
 
-        public void ShowSwitcher()
+        public void ShowSwitcher() { ShowSwitcher(null); }
+        void ShowSwitcher(string app)
         {
             if (!active) return;
             if (!home.IsVisible || Native.GetForegroundWindow() != home.Handle) GoHome();
-            home.OpenSwitcher();
+            home.OpenSwitcher(app);
         }
 
         // The Start button cannot be reassigned, so the home screen takes over once Start appears.
@@ -3374,6 +3790,9 @@ namespace TabletHome
             var big = new WF.ToolStripMenuItem("Make everything bigger in tablet mode") { Checked = Set.Bigger };
             big.Click += delegate { Set.Bigger = big.Checked = !Set.Bigger; Set.Save(); if (active) { scale.Request(Set.Bigger); FitWindows(); } };
             m.Items.Add(big);
+            var pad = new WF.ToolStripMenuItem("Mac-style trackpad gestures in tablet mode") { Checked = Set.MacPad };
+            pad.Click += delegate { Set.MacPad = pad.Checked = !Set.MacPad; Set.Save(); UsePad(); };
+            m.Items.Add(pad);
             m.Items.Add("Sort home screen A to Z", null, delegate { Set.Order.Clear(); Set.Save(); home.Rebuild(); });
             m.Items.Add("Check for updates", null, delegate { ShowUpdate(); });
             m.Items.Add("Exit", null, delegate { Exit(); });
@@ -3417,6 +3836,7 @@ namespace TabletHome
             if (active) { active = false; max.Leave(); }
             tap.Finish();
             scale.Finish();
+            padSetting.Finish();
             taskbarHider.Finish();
             startHider.Finish();
             iconDrop.Stop();
@@ -3439,6 +3859,11 @@ namespace TabletHome
         {
             if (args.Length == 2 && args[0] == "/guard")
                 TaskbarHider.Guard(args[1], System.IO.Path.Combine(System.IO.Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location), TaskbarMarker));
+            else if (args.Length == 2 && args[0] == PadSetting.Command)
+            {
+                var th = new Thread(delegate() { PadSetting.Run(System.IO.Path.GetDirectoryName(System.Reflection.Assembly.GetExecutingAssembly().Location), args[1] == "off"); });
+                th.SetApartmentState(ApartmentState.MTA); th.Start(); th.Join();
+            }
             else if (args.Length == 2 && args[0] == "/after")
             {
                 // Started by an update: the old version puts everything back first.

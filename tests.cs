@@ -163,6 +163,29 @@ namespace TabletHome
             True("update: no program or no version number, no update", Updater.Parse("{\"tag_name\":\"v2.0\",\"assets\":[]}") == null && Updater.Parse(json("newest", file, sha)) == null && Updater.Parse("[]") == null);
             True("update: 1.10 is newer than 1.9", Updater.Parse(json("v1.10.0", file, sha)).Number > Updater.Parse(json("1.9.5", file, sha)).Number);
 
+            // Fingers in a row, moved by dx and dy and drawn together or apart by "scale", then lifted one by one.
+            Func<int, double, double, double, int, string> pad = delegate(int n, double dx, double dy, double scale, int ms)
+            {
+                var g = new PadGesture(); var said = new List<string>(); double sum = 0; long now = 1000;
+                g.Moved += m => said.Add(m.ToString()); g.Slid += d => sum += d; g.Released += v => said.Add((sum > 0 ? "right" : "left") + (Math.Abs(v) > 0.35 ? " fast" : " slow"));
+                Func<int, double, List<System.Windows.Point>> at = (count, p) => Enumerable.Range(0, count).Select(i => new System.Windows.Point(0.5 + (i - (n - 1) / 2.0) * 0.1 * (1 + (scale - 1) * p) + dx * p, 0.25 + dy * p)).ToList();
+                for (int c = 1; c < n; c++) g.Feed(at(c, 0), now += 8);
+                for (int i = 0; i <= ms / 8; i++) g.Feed(at(n, i / (ms / 8.0)), now += 8);
+                for (int c = n - 1; c >= 0; c--) g.Feed(at(c, 1), now += 8);
+                return string.Join(" ", said) + (g.Idle ? "" : " not idle");
+            };
+            Same("trackpad: three fingers sideways slide, and tell the speed", new[] { pad(3, -0.3, 0.02, 1, 200), pad(3, 0.2, 0, 1, 2000) }, "Slide left fast", "Slide right slow");
+            Same("trackpad: up and down", new[] { pad(3, 0.02, -0.2, 1, 200), pad(3, 0, 0.2, 1, 200) }, "Up", "Down");
+            Same("trackpad: thumb and three fingers, together and apart", new[] { pad(4, 0, 0, 0.5, 200), pad(4, 0, 0, 1.8, 200) }, "Pinch", "Pinch");
+            Same("trackpad: one or two fingers, a rest and a four finger swipe are not for us", new[] { pad(1, 0.4, 0, 1, 200), pad(2, 0, 0.3, 1, 200), pad(3, 0.01, 0.01, 1, 500), pad(4, 0.3, 0, 1, 200) }, "", "", "", "");
+            var one = new System.Windows.Point(1, 1); var fr = new PadFrame(); Func<List<System.Windows.Point>, string> size = l => l == null ? "wait" : l.Count.ToString();
+            Same("trackpad: five places in one report, three used", new[] { size(fr.Take(3, new System.Windows.Point?[] { one, one, one, one, one })) }, "3");
+            Same("trackpad: three fingers in reports of two, twice", new[] { size(fr.Take(3, new System.Windows.Point?[] { one, one })), size(fr.Take(0, new System.Windows.Point?[] { one, null })), size(fr.Take(3, new System.Windows.Point?[] { one, one })), size(fr.Take(0, new System.Windows.Point?[] { one, one })) }, "wait", "3", "wait", "3");
+            Same("trackpad: a lifted finger does not count, and none is none", new[] { size(fr.Take(3, new System.Windows.Point?[] { one, null, one })), size(fr.Take(1, new System.Windows.Point?[] { null })), size(fr.Take(0, new System.Windows.Point?[] { null })) }, "2", "0", "0");
+            True("slide: a flick or more than half goes on, less goes back", SpaceSlider.Target(1, 1.2, 1, 3) == 2 && SpaceSlider.Target(1, 1.6, 0, 3) == 2 && SpaceSlider.Target(1, 1.4, 0, 3) == 1);
+            True("slide: turning back returns, and the ends are the ends", SpaceSlider.Target(1, 1.6, -1, 3) == 1 && SpaceSlider.Target(2, 2.3, 1, 3) == 2 && SpaceSlider.Target(0, -0.3, -1, 3) == 0);
+            True("trackpad gestures are on unless turned off", Reload("mode=Auto").MacPad && !SaveAndLoad(x => x.MacPad = false).MacPad);
+
             Console.WriteLine(failed == 0 ? "All checks passed." : failed + " checks failed.");
             return failed == 0 ? 0 : 1;
         }

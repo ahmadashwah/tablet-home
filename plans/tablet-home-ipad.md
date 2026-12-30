@@ -103,6 +103,15 @@ put back when it is done, after 3 s, on exit, and by the guard after a crash.
 Takes `TabletHome.exe` from the latest GitHub release, only from this repository, and checks its
 SHA-256 as reported by GitHub and its version. The running program is renamed, the new one starts
 with `/after <pid>`. Rehearsed with a local server: damaged file, good update, no connection.
+2026-12-29, Mac-style trackpad (asked for by the operator), tablet mode only: `TouchReader` also reads
+the trackpad through raw input, `PadGesture` tells the gestures apart, `SpaceSlider` slides DWM
+thumbnails of the home screen and the open windows, in the order they were opened. Minimized
+windows are left out. Windows' own three-finger swipes are off meanwhile. The running shell ignores
+changes in the registry (`ThreeFingerSlideEnabled`) and broadcasts, so `PadSetting` calls the
+undocumented `GetSetting` in `SettingsHandlers_nt.dll`, which the Settings app uses; that works at
+once. It runs in a short second copy (`TabletHome.exe /trackpad off|on`). The choice to go back to is
+kept in `restore-trackpad.flag`. Tested with a simulated trackpad (`CreateSyntheticPointerDevice2`,
+type 5): slides, up, down, pinch, desktop mode and back.
 Validation: checks passed for p1, p3 and p4 (see their shards); finger use not tested
 Audit: self-audit by the author, 1 round, closed; findings repaired in place. No
 independent auditor was used.

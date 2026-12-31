@@ -149,6 +149,12 @@ operator), from the right corner the control panel. Touches did not reach the ed
 2026-12-31, the icon menu also has Windows' own entries (asked for by the operator): `ShellMenu` asks for
 them each time, 30 to 400 ms, and matches their English names. The pins for Start and the taskbar are left
 out, and Uninstall opens Windows' list, so that one tap cannot remove an app.
+2026-12-31, the arrow shows the taskbar icons as a row of large pictures instead of a list of names (asked
+for by the operator). `TrayPictures` finds them by name: the icon of an installed app, else the picture
+Windows keeps in `NotifyIconSettings`, else a letter. A badge an app draws on its icon is not shown.
+2026-12-31, the icons in that row work as on the taskbar (asked for by the operator): a click presses them, a
+right click or a hold opens their own menu. `IconMenu` calls `ShowContextMenu` of UI Automation, which works
+while Windows hides the icon, and `MenuDrop` moves menus that open at the bottom of the screen to the icon.
 Validation: checks passed for p1, p3 and p4 (see their shards); finger use not tested
 Audit: self-audit by the author, 1 round, closed; findings repaired in place. No
 independent auditor was used.

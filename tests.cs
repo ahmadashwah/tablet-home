@@ -152,6 +152,11 @@ namespace TabletHome
             var real = Controller.PinSource();
             if (real != null) { var list = Native.ReadPins(real); Console.WriteLine("      pinned here: " + (list == null ? "not readable" : string.Join(", ", list.Select(x => x.Key == "" ? x.Value : x.Key)))); }
 
+            var kept = new List<TrayPictures.Stored> { new TrayPictures.Stored { Program = "TabletHome" }, new TrayPictures.Stored { Program = "Taskmgr", Tip = "Task Manager" }, new TrayPictures.Stored { Program = "explorer", Guid = "{6da68f06-00f1-4e6e-8158-7f1ffd4f9db9}" }, new TrayPictures.Stored { Program = "MoNotificationUx", Guid = "{7820AE81-23E3-4229-82C1-E41CB67D5B9C}" } };
+            Same("the pictures of taskbar icons are found by name", new[] { "Tablet Home: tablet mode", "Task Manager", "Bluetooth Devices", "Your device needs to restart to install updates.", "Something else", "" }.Select(x => { var found = TrayPictures.Find(x, kept); return found == null ? "none" : found.Program; }), "TabletHome", "Taskmgr", "explorer", "MoNotificationUx", "none", "none");
+            True("a name only counts as a whole word", TrayPictures.StartsWith("Windows Security - No actions", "Windows Security") && !TrayPictures.StartsWith("iCloudy", "iCloud") && !TrayPictures.StartsWith("x", ""));
+            True("a damaged picture is no picture", TrayPictures.Load(new byte[] { 1, 2, 3 }) == null);
+
             Same("Windows' part of the menu, in our order and without pins", ShellMenu.Pick(new[] { "Open", "Open file location", "Run as administrator", "Uninstall", "Unpi&n from Start", "Create &shortcut", "", null }), "Run as administrator", "Open file location", "Create shortcut", "Uninstall");
             True("an app that is gone has no such part", ShellMenu.For("Nothing.Here!App").Count == 0);
             Console.WriteLine("      File Explorer offers: " + string.Join(", ", ShellMenu.For("Microsoft.Windows.Explorer")));

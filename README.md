@@ -17,7 +17,8 @@ Built for and tested on a Surface Pro 7.
 - In an app, rest the pointer at the bottom edge and the Dock slides up over it
 - On the home screen, two fingers left or right on the trackpad change the page. A mouse
   wheel does too
-- The arrow at the top lists all taskbar icons, also the hidden ones
+- The arrow at the top shows all taskbar icons in a row, also the hidden ones. They work like
+  on the taskbar: click them, or right-click or hold them for their own menu
 - Swipe up from the bottom edge, like on an iPad: a short way shows the Dock over the app, a
   longer way goes home, and with a hold it shows the open apps. Along the edge it switches apps
 - Swipe down from the top edge for notifications, or from the right corner for the control panel

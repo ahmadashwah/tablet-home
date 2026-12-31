@@ -2124,18 +2124,61 @@ namespace TabletHome
             trayDot.Visibility = s.Icons.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        // All icons in the taskbar's corner by name, also those Windows hides, in a list below the button.
+        // All icons in the taskbar's corner, also those Windows hides, side by side below the button.
         void ShowTrayIcons()
         {
             var s = ctl.Taskbar;
             if (s.AllIcons.Count == 0) { if (s.Hidden != null) ShowHiddenIcons(); return; }
             LeaveFolder();
             overlay.Children.Clear();
-            var panel = new StackPanel { Width = 420 };
-            foreach (var i in s.AllIcons) { var e = i.Value; panel.Children.Add(MenuRow(i.Key == "" ? "Icon" : i.Key, delegate { ctl.PressTaskbar(e); })); }
-            if (s.Hidden != null && s.HiddenIcons.Count == 0) panel.Children.Add(MenuRow("Hidden icons", ShowHiddenIcons)); // Windows has not made its panel yet
-            ((Border)panel.Children[0]).BorderThickness = new Thickness(0);
+            var row = new WrapPanel { Margin = new Thickness(10, 4, 10, 4) };
+            var stored = TrayPictures.Read();
+            foreach (var i in s.AllIcons)
+            {
+                var e = i.Value; string name = i.Key == "" ? "Icon" : i.Key;
+                var picture = ctl.TrayPicture(name, stored);
+                FrameworkElement look;
+                if (picture == null) look = Plate(new AppEntry { Name = name }, 44);
+                else { look = new Image { Source = picture, Width = 44, Height = 44 }; RenderOptions.SetBitmapScalingMode(look, BitmapScalingMode.HighQuality); }
+                row.Children.Add(TrayCell(look, name, delegate(Point below, bool menu) { ctl.PressIcon(e, name, below, menu); }));
+            }
+            if (s.Hidden != null && s.HiddenIcons.Count == 0) row.Children.Add(TrayCell(Glyph("\uE712", 26), "Hidden icons", delegate { overlay.Visibility = Visibility.Collapsed; ShowHiddenIcons(); })); // Windows has not made its panel yet
+            int across = Math.Max(1, Math.Min(row.Children.Count, (int)((root.ActualWidth - 40) / TraySize)));
+            var panel = new StackPanel { Width = across * TraySize + 20 };
+            panel.Children.Add(row); trayRow = panel;
             DropBelow(trayButton, panel);
+        }
+
+        // Works like the icon on the taskbar: a click, or a right click for its own menu, where a finger holds.
+        // "act" gets the place below it on the screen, and whether the menu is wanted.
+        const double TraySize = 76;
+        FrameworkElement trayRow;
+        FrameworkElement TrayCell(FrameworkElement look, string name, Action<Point, bool> act)
+        {
+            var b = new Border { Width = TraySize, Height = TraySize, CornerRadius = new CornerRadius(14), Background = Brushes.Transparent, Child = look, ToolTip = name };
+            var at = new Point();
+            look.HorizontalAlignment = HorizontalAlignment.Center; look.VerticalAlignment = VerticalAlignment.Center;
+            b.MouseEnter += delegate { b.Background = Tint(40, 255); };
+            bool held = false, finger = false;
+            var wait = new DispatcherTimer(DispatcherPriority.Normal) { Interval = hold.Interval };
+            wait.Tick += delegate { wait.Stop(); held = true; b.Background = Tint(90, 255); };
+            Action<bool> press = delegate(bool menu)
+            {
+                // The row stays behind a menu, and goes away for whatever a click opens.
+                if (!menu) overlay.Visibility = Visibility.Collapsed;
+                act(at, menu);
+            };
+            Action begin = delegate { held = false; wait.Stop(); wait.Start(); at = b.PointToScreen(new Point(TraySize / 2, TraySize)); };
+            // In a list that can scroll, a finger only counts as the mouse button once it is lifted, and the list
+            // takes the touch right away. These events tell how long the finger is really down.
+            b.StylusDown += delegate { begin(); finger = true; };
+            b.StylusUp += delegate { wait.Stop(); finger = false; };
+            b.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e) { if (e.StylusDevice == null) begin(); };
+            // Also comes while a finger is down, when the pointer was here before. "held" lasts until the next press.
+            b.MouseLeave += delegate { if (finger) return; wait.Stop(); b.Background = Brushes.Transparent; };
+            b.MouseRightButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; at = b.PointToScreen(new Point(TraySize / 2, TraySize)); press(true); };
+            OnTap(b, name, delegate { bool menu = held; wait.Stop(); held = false; b.Background = Brushes.Transparent; press(menu); });
+            return b;
         }
 
         // Rolls a list down from below a button. A tap beside it closes it, like every panel.
@@ -2344,7 +2387,13 @@ namespace TabletHome
 
         public bool SwitcherOpen { get { return switcher.IsOpen; } }
         public bool Editing { get { return editing; } }
-        public void MovedOn() { switcher.Close(); EndEdit(); }
+        public void MovedOn()
+        {
+            switcher.Close(); EndEdit();
+            if (trayRow == null) return;
+            if (trayRow.IsVisible) overlay.Visibility = Visibility.Collapsed; // its menu opened an app
+            trayRow = null;
+        }
         public void OpenSwitcher(string app)
         {
             if (pressed) CancelPress();
@@ -2791,6 +2840,66 @@ namespace TabletHome
         public static string OneLine(string s) { return Regex.Replace(s ?? "", @"\s+", " ").Trim(); }
     }
 
+    // Windows tells only the names of the icons in the taskbar's corner, but it keeps a picture of each in the registry.
+    static class TrayPictures
+    {
+        public class Stored { public string Program = "", Tip = "", Guid = ""; public byte[] Picture; }
+
+        // Windows' own icons, whose names have nothing to do with a program.
+        static readonly KeyValuePair<string, string>[] Own =
+        {
+            new KeyValuePair<string, string>("^Bluetooth", "{6DA68F06-00F1-4E6E-8158-7F1FFD4F9DB9}"),
+            new KeyValuePair<string, string>("^Safely Remove", "{7820AE78-23E3-4229-82C1-E41CB67D5B9C}"),
+            new KeyValuePair<string, string>("updat|restart", "{7820AE81-23E3-4229-82C1-E41CB67D5B9C}"),
+        };
+
+        public static List<Stored> Read()
+        {
+            var all = new List<Stored>();
+            try
+            {
+                using (var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Control Panel\NotifyIconSettings"))
+                    if (key != null) foreach (string n in key.GetSubKeyNames())
+                        using (var k = key.OpenSubKey(n))
+                        {
+                            var picture = k == null ? null : k.GetValue("IconSnapshot") as byte[];
+                            if (picture == null || picture.Length == 0) continue;
+                            string exe = k.GetValue("ExecutablePath") as string ?? "";
+                            all.Add(new Stored { Program = System.IO.Path.GetFileNameWithoutExtension(exe), Tip = k.GetValue("InitialTooltip") as string ?? "", Guid = k.GetValue("IconGuid") as string ?? "", Picture = picture });
+                        }
+            }
+            catch { } // a letter is shown instead
+            return all;
+        }
+
+        static string Letters(string s) { return new string(s.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant(); }
+
+        // Icons are called "Windows Security - No actions needed" or "Tablet Home: tablet mode", so the program is at the start.
+        public static bool StartsWith(string name, string program)
+        {
+            return program != "" && name.StartsWith(program, StringComparison.CurrentCultureIgnoreCase) && (name.Length == program.Length || !char.IsLetterOrDigit(name[program.Length]));
+        }
+
+        public static Stored Find(string name, List<Stored> all)
+        {
+            string n = Letters(name);
+            var s = all.FirstOrDefault(x => StartsWith(name, x.Tip)) ?? all.FirstOrDefault(x => Letters(x.Program).Length > 2 && n.StartsWith(Letters(x.Program)));
+            if (s != null) return s;
+            foreach (var o in Own) if (Regex.IsMatch(name, o.Key, RegexOptions.IgnoreCase)) return all.FirstOrDefault(x => string.Equals(x.Guid, o.Value, StringComparison.OrdinalIgnoreCase));
+            return null;
+        }
+
+        public static ImageSource Load(byte[] png)
+        {
+            try
+            {
+                var f = BitmapFrame.Create(new System.IO.MemoryStream(png), BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+                f.Freeze(); return f;
+            }
+            catch { return null; }
+        }
+    }
+
     // Reads the taskbar: which apps are open and what its corner shows.
     // Asking the taskbar can be slow, so that happens on a separate thread.
     class TaskbarReader
@@ -2891,7 +3000,103 @@ namespace TabletHome
                 try { ((System.Windows.Automation.InvokePattern)e.GetCurrentPattern(System.Windows.Automation.InvokePattern.Pattern)).Invoke(); } catch { } // gone by now
             });
         }
+
+        // The same for a right click.
+        public static void PressRight(System.Windows.Automation.AutomationElement e)
+        {
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { IconMenu.Show(e.GetRuntimeId(), new[] { Inside(Native.FindWindow(IconDrop.ClassName, null)), BarWindow() }); } catch { } // gone by now
+            });
+        }
     }
+
+    // Opens the menu of an icon in the taskbar's corner, as a right click on it does, also while Windows hides
+    // the icon. The part of .NET for this is older than the function, so it is called by its place in the interface.
+    static class IconMenu
+    {
+        delegate int FromHandle(IntPtr me, IntPtr window, out IntPtr element);
+        delegate int Everything(IntPtr me, out IntPtr condition);
+        delegate int Find(IntPtr me, int scope, IntPtr condition, out IntPtr list);
+        delegate int Length(IntPtr me, out int n);
+        delegate int Item(IntPtr me, int i, out IntPtr element);
+        delegate int RuntimeId(IntPtr me, [MarshalAs(UnmanagedType.SafeArray, SafeArraySubType = VarEnum.VT_I4)] out int[] id);
+        delegate int Menu(IntPtr me);
+
+        static object Call(IntPtr o, int place, Type t) { return Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(Marshal.ReadIntPtr(o), place * IntPtr.Size), t); }
+        static void Free(params IntPtr[] all) { foreach (var p in all) if (p != IntPtr.Zero) Marshal.Release(p); }
+
+        // "windows" are those that can hold the icon.
+        public static bool Show(int[] id, IEnumerable<IntPtr> windows)
+        {
+            Guid automation = new Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), element3 = new Guid("8471DF34-AEE0-4A01-A7DE-7DB9AF12C296");
+            object o = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("e22ad333-b25f-460c-83d0-0581107395c9")));
+            IntPtr any = Marshal.GetIUnknownForObject(o), a = IntPtr.Zero, all = IntPtr.Zero;
+            try
+            {
+                if (Marshal.QueryInterface(any, ref automation, out a) != 0 || ((Everything)Call(a, 21, typeof(Everything)))(a, out all) != 0) return false;
+                foreach (var h in windows)
+                {
+                    IntPtr top = IntPtr.Zero, list = IntPtr.Zero;
+                    try
+                    {
+                        int n;
+                        if (h == IntPtr.Zero || ((FromHandle)Call(a, 6, typeof(FromHandle)))(a, h, out top) != 0 || top == IntPtr.Zero) continue;
+                        if (((Find)Call(top, 6, typeof(Find)))(top, 4, all, out list) != 0 || list == IntPtr.Zero || ((Length)Call(list, 3, typeof(Length)))(list, out n) != 0) continue;
+                        for (int i = 0; i < n; i++)
+                        {
+                            IntPtr e = IntPtr.Zero, e3 = IntPtr.Zero;
+                            try
+                            {
+                                int[] its;
+                                if (((Item)Call(list, 4, typeof(Item)))(list, i, out e) != 0 || e == IntPtr.Zero) continue;
+                                if (((RuntimeId)Call(e, 4, typeof(RuntimeId)))(e, out its) != 0 || its == null || !its.SequenceEqual(id)) continue;
+                                return Marshal.QueryInterface(e, ref element3, out e3) == 0 && ((Menu)Call(e3, 91, typeof(Menu)))(e3) == 0;
+                            }
+                            finally { Free(e3, e); }
+                        }
+                    }
+                    finally { Free(list, top); }
+                }
+                return false;
+            }
+            finally { Free(all, a, any); }
+        }
+    }
+
+    // Many icons open their menu where the taskbar would be, at the bottom. This puts it below the icon that was pressed.
+    class MenuDrop
+    {
+        const string ClassName = "#32768";
+        readonly DispatcherTimer t = new DispatcherTimer(DispatcherPriority.Render) { Interval = TimeSpan.FromMilliseconds(8) };
+        readonly System.Diagnostics.Stopwatch asked = new System.Diagnostics.Stopwatch();
+        HashSet<IntPtr> before; Point below;
+
+        public MenuDrop() { t.Tick += delegate { Step(); }; }
+
+        static List<IntPtr> Open()
+        {
+            var l = new List<IntPtr>();
+            for (IntPtr h = IntPtr.Zero; (h = Native.FindWindowEx(IntPtr.Zero, h, ClassName, null)) != IntPtr.Zero; ) if (Native.IsWindowVisible(h)) l.Add(h);
+            return l;
+        }
+
+        public void Expect(Point p) { below = p; before = new HashSet<IntPtr>(Open()); asked.Restart(); t.Start(); }
+        public void Stop() { t.Stop(); }
+
+        void Step()
+        {
+            // Another press is about something else, and so is the menu that it opens.
+            if (asked.ElapsedMilliseconds > 2000 || Native.IsDown(1) || Native.IsDown(2)) { Stop(); return; }
+            IntPtr h = Open().FirstOrDefault(x => !before.Contains(x)); Native.RECT r;
+            if (h == IntPtr.Zero || !Native.GetWindowRect(h, out r) || r.right - r.left < 8) return;
+            Stop();
+            var s = WF.Screen.FromPoint(new System.Drawing.Point((int)below.X, (int)below.Y)).Bounds;
+            int y = Math.Max(s.Top, Math.Min((int)below.Y, s.Bottom - 8 - (r.bottom - r.top)));
+            Native.SetWindowPos(h, IntPtr.Zero, IconDrop.LeftBelow((int)below.X, r.right - r.left, s.Left, s.Right), y, 0, 0, 0x15); // no resize, reorder or activation
+        }
+    }
+
     // Keeps Windows' control panel at the top of the screen while it is open, but only when this
     // app opened it. From the taskbar or the keyboard it stays at the bottom, where Windows puts it.
     // It slides down from above the screen, which also hides the way Windows slides it up. Windows always opens
@@ -3466,7 +3671,7 @@ namespace TabletHome
             }
             else
             {
-                home.Hide(); button.Hide(); corner.Hide(); topEdge.Hide(); panelToTop.Stop(); iconDrop.Stop();
+                home.Hide(); button.Hide(); corner.Hide(); topEdge.Hide(); panelToTop.Stop(); iconDrop.Stop(); menuDrop.Stop();
                 max.Leave();
                 scale.Request(false);
                 taskbarHider.Request(false); startHider.Request(false);
@@ -3516,7 +3721,7 @@ namespace TabletHome
             if (panelOverHome)
             {
                 if (!home.IsVisible || Maximizer.IsAppWindow(front)) panelOverHome = false; // moved on to an app
-                else if (show && (front == IntPtr.Zero || WindowsPanels.Contains(Native.ClassOf(front)))) show = false;
+                else if (show && (front == IntPtr.Zero || !Native.IsWindowVisible(front) || WindowsPanels.Contains(Native.ClassOf(front)))) show = false; // menus belong to windows out of sight
             }
             if (!Set.NeedsButton) show = false;
             if (show && !button.IsVisible) button.Show();
@@ -3692,6 +3897,15 @@ namespace TabletHome
             return list;
         }
 
+        // The large icon of an installed app, or else what the taskbar shows.
+        public ImageSource TrayPicture(string name, List<TrayPictures.Stored> stored)
+        {
+            var app = Apps.Where(a => a.Icon != null && TrayPictures.StartsWith(name, a.Name)).OrderByDescending(a => a.Name.Length).FirstOrDefault();
+            if (app != null) return app.Icon;
+            var s = TrayPictures.Find(name, stored);
+            return s == null ? null : TrayPictures.Load(s.Picture);
+        }
+
         ImageSource ProgramIcon(string id)
         {
             try
@@ -3806,6 +4020,17 @@ namespace TabletHome
         {
             panelOverHome = home.IsVisible && Native.GetForegroundWindow() == home.Handle;
             TaskbarReader.Press(e);
+        }
+
+        // An icon from the taskbar's corner, pressed on the home screen. "below" is the place for its menu.
+        readonly MenuDrop menuDrop = new MenuDrop();
+        public void PressIcon(System.Windows.Automation.AutomationElement e, string name, Point below, bool menu)
+        {
+            Native.AllowSetForegroundWindow(-1);
+            menuDrop.Expect(below);
+            if (!menu && name != TaskbarState.OneLine(tray.Text)) { PressTaskbar(e); return; } // a click on our own icon would do nothing
+            panelOverHome = home.IsVisible && Native.GetForegroundWindow() == home.Handle;
+            TaskbarReader.PressRight(e);
         }
 
         public void Launch(AppEntry a)

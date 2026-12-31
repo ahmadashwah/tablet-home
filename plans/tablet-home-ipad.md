@@ -146,6 +146,9 @@ finger creeps on while it rests. `HoldWatch` now allows 2.5 percent of the heigh
 swipes are checks in `tests.cs`. A pull from the top edge opens the notifications (asked for by the
 operator), from the right corner the control panel. Touches did not reach the edge windows any more, so
 `TopPull` reads the touch screen; the windows still keep the touch from the app below.
+2026-12-31, the icon menu also has Windows' own entries (asked for by the operator): `ShellMenu` asks for
+them each time, 30 to 400 ms, and matches their English names. The pins for Start and the taskbar are left
+out, and Uninstall opens Windows' list, so that one tap cannot remove an app.
 Validation: checks passed for p1, p3 and p4 (see their shards); finger use not tested
 Audit: self-audit by the author, 1 round, closed; findings repaired in place. No
 independent auditor was used.

@@ -152,6 +152,10 @@ namespace TabletHome
             var real = Controller.PinSource();
             if (real != null) { var list = Native.ReadPins(real); Console.WriteLine("      pinned here: " + (list == null ? "not readable" : string.Join(", ", list.Select(x => x.Key == "" ? x.Value : x.Key)))); }
 
+            Same("Windows' part of the menu, in our order and without pins", ShellMenu.Pick(new[] { "Open", "Open file location", "Run as administrator", "Uninstall", "Unpi&n from Start", "Create &shortcut", "", null }), "Run as administrator", "Open file location", "Create shortcut", "Uninstall");
+            True("an app that is gone has no such part", ShellMenu.For("Nothing.Here!App").Count == 0);
+            Console.WriteLine("      File Explorer offers: " + string.Join(", ", ShellMenu.For("Microsoft.Windows.Explorer")));
+
             var icons = new TaskbarState(); string none = icons.Signature;
             icons.HiddenIcons.Add(new KeyValuePair<string, System.Windows.Automation.AutomationElement>("WhatsApp", null)); bool noticed = icons.Signature != none;
             icons.Icons.Add(new KeyValuePair<string, System.Windows.Automation.AutomationElement>("Claude", null));

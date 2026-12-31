@@ -21,7 +21,9 @@ Built for and tested on a Surface Pro 7.
 - Swipe up from the bottom edge, like on an iPad: a short way shows the Dock over the app, a
   longer way goes home, and with a hold it shows the open apps. Along the edge it switches apps
 - Swipe down from the top edge for notifications, or from the right corner for the control panel
-- Right-click an icon for its menu, on the home screen and in the Dock, also over an app
+- Right-click an icon for its menu, on the home screen and in the Dock, also over an app. It
+  has what Windows offers for the app as well, such as Run as administrator, Open file
+  location and Create shortcut
 - Pinning an app to the taskbar adds it to the Dock, and unpinning it takes it out. The
   Dock holds up to 8 apps; changes in the Dock do not change the taskbar
 - Weather, keyboard language, taskbar icons, Quick Settings and notifications are

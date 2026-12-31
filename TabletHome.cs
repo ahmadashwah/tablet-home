@@ -2249,17 +2249,19 @@ namespace TabletHome
 
         void ShowMenu(AppEntry a)
         {
+            var items = ctl.MenuFor(a, delegate { Open(a); }); // first, because asking Windows takes a moment
             LeaveFolder();
             overlay.Children.Clear();
             var panel = new StackPanel { Width = 320 };
             panel.Children.Add(new TextBlock { Text = a.Name, FontSize = 20, FontWeight = FontWeights.SemiBold, Margin = new Thickness(20, 18, 20, 12), TextTrimming = TextTrimming.CharacterEllipsis });
-            foreach (var row in ctl.MenuFor(a, delegate { Open(a); })) panel.Children.Add(MenuRow(row.Key, row.Value));
+            foreach (var row in items) panel.Children.Add(MenuRow(row.Key, row.Value));
             ShowPanel(panel);
         }
 
         void ShowPanel(StackPanel panel)
         {
-            overlay.Children.Add(new Border { Child = panel, CornerRadius = new CornerRadius(22), Background = new SolidColorBrush(Color.FromRgb(44, 46, 54)), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(0, 0, 0, 10) });
+            var scroll = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly, MaxHeight = Math.Max(120, root.ActualHeight - 60) };
+            overlay.Children.Add(new Border { Child = scroll, CornerRadius = new CornerRadius(22), Background = new SolidColorBrush(Color.FromRgb(44, 46, 54)), HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(0, 0, 0, 10) });
             overlay.Visibility = Visibility.Visible;
         }
 
@@ -2561,9 +2563,11 @@ namespace TabletHome
         void ShowMenu(AppEntry a, FrameworkElement icon)
         {
             menu.IsOpen = false;
+            var items = ctl.MenuFor(a, delegate { ctl.Launch(a); }); // first, because asking Windows takes a moment
+            if (!edge.Open) return;
             var rows = new StackPanel { Width = 270 };
             rows.Children.Add(new TextBlock { Text = a.Name, FontSize = 16, FontWeight = FontWeights.SemiBold, Margin = new Thickness(16, 12, 16, 10), TextTrimming = TextTrimming.CharacterEllipsis });
-            foreach (var r in ctl.MenuFor(a, delegate { ctl.Launch(a); }))
+            foreach (var r in items)
             {
                 var act = r.Value;
                 var row = new Border { Height = 42, CornerRadius = new CornerRadius(10), Margin = new Thickness(6, 0, 6, 0), Background = Brushes.Transparent };
@@ -2574,7 +2578,9 @@ namespace TabletHome
                 row.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs e) { e.Handled = true; edge.Close(); Sink(); act(); ctl.MenuUsed(); };
                 rows.Children.Add(row);
             }
-            var box = new Border { Child = rows, CornerRadius = new CornerRadius(18), Background = new SolidColorBrush(Color.FromRgb(44, 46, 54)), BorderBrush = panel.BorderBrush, BorderThickness = new Thickness(1), Padding = new Thickness(0, 0, 0, 6), Margin = new Thickness(0, 0, 0, 18), LayoutTransform = panel.LayoutTransform };
+            double zoom = panel.LayoutTransform.Value.M22, room = (Native.ScreenFor(this).Height - ActualHeight) / zoom - 40;
+            var scroll = new ScrollViewer { Content = rows, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly, MaxHeight = Math.Max(120, room) };
+            var box = new Border { Child = scroll, CornerRadius = new CornerRadius(18), Background = new SolidColorBrush(Color.FromRgb(44, 46, 54)), BorderBrush = panel.BorderBrush, BorderThickness = new Thickness(1), Padding = new Thickness(0, 0, 0, 6), Margin = new Thickness(0, 0, 0, 18), LayoutTransform = panel.LayoutTransform };
             System.Windows.Documents.TextElement.SetForeground(box, Foreground); System.Windows.Documents.TextElement.SetFontFamily(box, FontFamily);
             menu.Child = box; menu.PlacementTarget = icon;
             Native.WasPressed(1); Native.WasPressed(2); Native.WasPressed(0x1B); // forget the click that opened it
@@ -3023,6 +3029,52 @@ namespace TabletHome
 
         // Centered on x, but inside the screen.
         public static int LeftBelow(int x, int width, int left, int right) { return Math.Max(left + 8, Math.Min(right - 8 - width, x - width / 2)); }
+    }
+
+    // What Windows itself offers for an app when it is right-clicked.
+    static class ShellMenu
+    {
+        public const string Uninstall = "Uninstall";
+        // "Open" is in the menu already, and the Dock and the home screen take the place of the pins.
+        static readonly string[] Known = { "Open new window", "Run as administrator", "Open file location", "Map network drive", "Disconnect network drive", "Manage", "Properties", "Create shortcut", Uninstall };
+
+        public static List<string> Pick(IEnumerable<string> names)
+        {
+            var all = new HashSet<string>(names.Select(Plain));
+            return Known.Where(all.Contains).ToList();
+        }
+        static string Plain(string name) { return (name ?? "").Replace("&", ""); } // marks the letter for the keyboard
+
+        static dynamic Verbs(string id)
+        {
+            dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+            dynamic item = shell.NameSpace("shell:AppsFolder").ParseName(id);
+            return item == null ? null : item.Verbs();
+        }
+
+        // Windows can take long, for example for a shortcut to a drive that is not there. Then the menu goes without.
+        public static List<string> For(string id)
+        {
+            var names = new List<string>();
+            var th = new Thread(delegate()
+            {
+                try { dynamic all = Verbs(id); if (all != null) foreach (dynamic v in all) names.Add((string)v.Name); } catch { }
+            }) { IsBackground = true };
+            th.SetApartmentState(ApartmentState.STA); th.Start();
+            return th.Join(1200) ? Pick(names) : new List<string>();
+        }
+
+        // On a thread of its own, because Windows can stop to ask something, such as for an administrator.
+        public static void Run(string id, string name)
+        {
+            Native.AllowSetForegroundWindow(-1);
+            var th = new Thread(delegate()
+            {
+                try { foreach (dynamic v in Verbs(id)) if (Plain((string)v.Name) == name) { v.DoIt(); break; } } catch { } // gone by now, or the user said no
+                Thread.CurrentThread.Join(5000); // part of the work can still be going on
+            }) { IsBackground = true };
+            th.SetApartmentState(ApartmentState.STA); th.Start();
+        }
     }
 
     class Release { public Version Number; public string Url, Hash; }
@@ -3595,15 +3647,17 @@ namespace TabletHome
         {
             var m = new List<KeyValuePair<string, Action>>();
             Action<string, Action> add = (text, act) => m.Add(new KeyValuePair<string, Action>(text, act));
-            var windows = WindowsOf(a.Id);
+            var windows = WindowsOf(a.Id); bool uninstall = false;
             if (windows.Count < 2) add("Open", open);
             else foreach (var w in windows.Take(5)) { var h = w; string t = Native.TitleOf(h); add(t == "" ? a.Name : t, delegate { SwitchTo(h); }); }
             if (windows.Count > 0) add(windows.Count == 1 ? "Close" : "Close all " + windows.Count + " windows", delegate { Close(a.Id); });
             if (!IsInstalled(a.Id)) return m;
+            foreach (var v in ShellMenu.For(a.Id)) { string name = v; if (name != ShellMenu.Uninstall) add(name, delegate { ShellMenu.Run(a.Id, name); }); else uninstall = true; }
             if (Set.Dock.Contains(a.Id)) add("Remove from Dock", delegate { Set.Dock.Remove(a.Id); });
             else if (Layout.DockHasRoom(Set, IsInstalled)) add("Add to Dock", delegate { Layout.PutInDock(Set, a.Id, null, IsInstalled); });
             if (OnHome(a)) add("Hide from home screen", delegate { Layout.Hide(Set, a.Id); });
             else add("Show on home screen", delegate { Set.Hidden.Remove(a.Id); Set.Shown.Add(a.Id); });
+            if (uninstall) add("Uninstall in Windows Settings", OpenUninstall);
             return m;
         }
         public void MenuUsed() { Set.Save(); home.Rebuild(); }

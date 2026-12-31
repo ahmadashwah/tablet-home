@@ -152,6 +152,11 @@ namespace TabletHome
             var real = Controller.PinSource();
             if (real != null) { var list = Native.ReadPins(real); Console.WriteLine("      pinned here: " + (list == null ? "not readable" : string.Join(", ", list.Select(x => x.Key == "" ? x.Value : x.Key)))); }
 
+            var icons = new TaskbarState(); string none = icons.Signature;
+            icons.HiddenIcons.Add(new KeyValuePair<string, System.Windows.Automation.AutomationElement>("WhatsApp", null)); bool noticed = icons.Signature != none;
+            icons.Icons.Add(new KeyValuePair<string, System.Windows.Automation.AutomationElement>("Claude", null));
+            Same("taskbar icons: those in view, then the hidden ones", icons.AllIcons.Select(i => i.Key), "Claude", "WhatsApp");
+            True("a new hidden icon is noticed", noticed);
             True("the hidden icons open below the button and stay on the screen", IconDrop.LeftBelow(1000, 400, 0, 2736) == 800 && IconDrop.LeftBelow(2700, 400, 0, 2736) == 2328 && IconDrop.LeftBelow(10, 400, 0, 2736) == 8);
 
             Func<string, string, string, string> json = (tag, url, sum) => "{\"tag_name\":\"" + tag + "\",\"assets\":[{\"name\":\"notes.txt\"},{\"name\":\"TabletHome.exe\",\"browser_download_url\":\"" + url + "\",\"digest\":\"" + sum + "\"}]}";
@@ -201,6 +206,58 @@ namespace TabletHome
             for (int i = 0; i < 12; i++) late.Feed(Enumerable.Range(0, i < 8 ? 2 : 3).Select(n => new System.Windows.Point(0.3 + n * 0.1 + i * 0.01, 0.3)).ToList(), 1000 + i * 8);
             Same("pages: a third finger that lands late turns no page", new[] { lateSpeed.ToString() }, "0");
             Same("pages: one finger, three fingers, up and down, and a rest do nothing", new[] { two(1, 0.4, 0, 200), two(3, 0.4, 0, 200), two(2, 0.02, 0.3, 200), two(2, 0.005, 0, 400) }, "", "", "", "");
+
+            // A finger from (x, y) by dx and dy in "ms", on a screen of 3 by 2.
+            Func<double, double, double, double, int, string> edgeSwipe = delegate(double x, double y, double dx, double dy, int ms)
+            {
+                var es = new EdgeSwipe(); var said = new List<string>(); double sum = 0; long now = 1000;
+                es.Began += () => said.Add("began"); es.WentFar += () => said.Add("far"); es.SideBegan += () => said.Add("side");
+                es.Slid += v => sum += v; es.SideEnded += v => said.Add((sum < 0 ? "left" : "right") + (Math.Abs(v) > 0.35 ? " fast" : " slow")); es.Lifted += m => said.Add("lifted " + m);
+                for (int i = 0; i <= ms / 8; i++) es.Feed(1, x + dx * i / (ms / 8), y + dy * i / (ms / 8), 1.5, now += 8);
+                es.Feed(0, 0, 0, 1.5, now += 8);
+                return string.Join(", ", said) + (es.Busy ? ", busy" : "");
+            };
+            Same("bottom edge: a short way up, far up", new[] { edgeSwipe(0.5, 0.999, 0, -0.08, 120), edgeSwipe(0.5, 0.999, 0.02, -0.5, 250) }, "began, lifted Short", "began, far, lifted Far");
+            Same("bottom edge: along it", new[] { edgeSwipe(0.7, 0.999, -0.4, -0.05, 200), edgeSwipe(0.3, 0.999, 0.2, 0, 2000) }, "began, side, left fast, lifted Side", "began, side, right slow, lifted Side");
+            // As a Surface reports a finger: in hundredths of a millimetre, not in pixels.
+            var mid = TouchReader.Part(new System.Windows.Point(25324, 10058), 25977, 17318, false); var low = TouchReader.Part(new System.Windows.Point(1368, 1822), 2736, 1824, false); var over = TouchReader.Part(new System.Windows.Point(0, 0), 2736, 1824, true);
+            Same("bottom edge: a finger half way up is not at the edge", new[] { edgeSwipe(mid.X, mid.Y, -0.4, 0, 200), edgeSwipe(low.X, low.Y, -0.4, 0, 200), edgeSwipe(over.X, over.Y, -0.4, 0, 200) }, "", "began, side, left fast, lifted Side", "began, side, left fast, lifted Side");
+            Same("bottom edge: a tap, and a finger from elsewhere, do nothing", new[] { edgeSwipe(0.5, 0.999, 0, -0.005, 80), edgeSwipe(0.5, 0.9, 0, -0.5, 200) }, "began, lifted None", "");
+
+            Func<double, double, double, double, string> pull = delegate(double x, double y, double dx, double dy)
+            {
+                var tp = new TopPull(); string began = ""; tp.Pulled += v => began += v.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+                for (int i = 0; i <= 20; i++) tp.Feed(1, x + dx * i / 20, y + dy * i / 20, 1.5);
+                tp.Feed(0, 0, 0, 1.5); return began;
+            };
+            Same("top edge: down from it, straight or slanting", new[] { pull(0.45, 0, 0, 0.3), pull(0.98, 0, -0.17, 0.46) }, "0.45", "0.98");
+            Same("top edge: along it, from below it, and a tap do nothing", new[] { pull(0.2, 0, 0.5, 0.06), pull(0.45, 0.05, 0, 0.3), pull(0.45, 0, 0, 0.01) }, "", "", "");
+
+            // Recorded from a real finger on a Surface: time and height, the last number is when it was lifted. It never rests completely.
+            Func<string, bool> heldBy = delegate(string path)
+            {
+                var rh = new HoldWatch(); var steps = path.Split(' '); int end = int.Parse(steps[steps.Length - 1]), at = 0; double y = 0; bool yes = false;
+                for (int ms = 0; ms < end; ms += 10)
+                {
+                    while (at < steps.Length - 1 && int.Parse(steps[at].Split(':')[0]) <= ms) y = double.Parse(steps[at++].Split(':')[1], System.Globalization.CultureInfo.InvariantCulture);
+                    rh.Feed(1, 0.5, y, 1000 + ms); yes |= rh.Held(1000 + ms);
+                }
+                return yes;
+            };
+            Same("swipe and hold: real ones count", new[] {
+                heldBy("0:1.000 68:0.864 129:0.769 198:0.675 259:0.600 328:0.543 388:0.512 456:0.486 519:0.465 579:0.452 639:0.443 708:0.431 768:0.426 828:0.421 889:0.416 957:0.411 1017:0.409 1077:0.407 1139:0.406 1207:0.406 1268"),
+                heldBy("0:1.000 68:0.891 129:0.843 199:0.794 259:0.755 328:0.703 388:0.672 448:0.641 509:0.608 578:0.572 638:0.541 698:0.510 767:0.482 827:0.464 887:0.449 947:0.439 1008:0.428 1077:0.420 1137:0.413 1198:0.408 1258:0.405 1327:0.402 1388:0.399 1448:0.395 1508:0.393 1568:0.392 1628:0.392 1698:0.394 1717"),
+                heldBy("0:1.000 69:0.910 131:0.862 198:0.815 259:0.774 320:0.733 388:0.691 450:0.659 522:0.627 588:0.593 657:0.549 720:0.508 787:0.475 847:0.458 907:0.442 967:0.425 1027:0.408 1087:0.397 1147:0.385 1207:0.375 1268:0.363 1337:0.350 1397:0.341 1457:0.339 1519:0.341 1569"),
+                heldBy("0:1.000 66:0.940 136:0.898 196:0.859 256:0.817 325:0.772 385:0.734 446:0.699 515:0.661 575:0.631 635:0.603 695:0.576 755:0.551 816:0.528 885:0.502 945:0.481 1005:0.465 1065:0.449 1125:0.435 1197:0.424 1266:0.417 1335:0.412 1398:0.410 1465:0.409 1525:0.408 1585:0.407 1646:0.407 1716:0.406 1779:0.406 1846:0.405 1914:0.405 1975:0.404 2035:0.404 2096:0.403 2165:0.403 2233:0.402 2294:0.401 2364:0.400 2424:0.400 2485:0.399 2554:0.399 2624:0.398 2685:0.398 2754:0.398 2824:0.398 2884:0.398 2903"),
+                heldBy("0:1.000 68:0.909 129:0.864 189:0.815 258:0.758 320:0.710 388:0.661 448:0.616 517:0.563 577:0.519 638:0.485 707:0.451 767:0.428 827:0.410 887:0.398 947:0.391 1007:0.388 1067:0.386 1127:0.384 1187:0.383 1247:0.383 1318:0.382 1378:0.381 1439:0.380 1507:0.380 1567:0.379 1639:0.379 1707:0.378 1767:0.378 1827:0.378 1888:0.377 1959:0.377 2027:0.377 2087:0.377 2156:0.377 2216:0.377 2276:0.377 2337:0.377 2408"),
+                heldBy("0:1.000 67:0.923 140:0.833 209:0.736 277:0.672 339:0.619 408:0.566 477:0.513 538:0.476 608:0.453 677:0.444 737:0.440 797:0.439 857:0.439 908"),
+                heldBy("0:1.000 68:0.919 129:0.833 198:0.739 258:0.673 328:0.601 397:0.532 457:0.491 517:0.470 578:0.462 647:0.455 707:0.453 767:0.452 828:0.451 898:0.449 967:0.449 1027:0.448 1087:0.448 1147:0.450 1167")
+            }.Select(x => x ? "held" : "no"), "held", "held", "held", "held", "held", "held", "held");
+            Same("swipe and hold: real quick swipes do not", new[] {
+                heldBy("0:0.660 69:0.600 140:0.514 209:0.441 269:0.392 329:0.353 389:0.322 458:0.310 469"),
+                heldBy("0:0.586 60:0.484 122"),
+                heldBy("0:0.417 60:0.481 121:0.627 190:0.694 250:0.701 311:0.702 382")
+            }.Select(x => x ? "held" : "no"), "no", "no", "no");
 
             Console.WriteLine(failed == 0 ? "All checks passed." : failed + " checks failed.");
             return failed == 0 ? 0 : 1;

@@ -129,6 +129,23 @@ up until something is chosen or clicked elsewhere.
 2026-12-30, two fingers sideways on the trackpad change the page, up and down no longer do (asked for
 by the operator). `PagePad` reads the trackpad itself, also with the Mac gestures off, because wheel
 messages go on after the fingers lift and look the same as those of a mouse wheel, which still works.
+2026-12-30, the arrow rolls down one list of all taskbar icons, hidden ones included (asked for by the
+operator). Windows' panel of hidden icons can be read and pressed while it is closed. Its own panel only
+opens from the list when it cannot be read yet. Checked with a simulated mouse; not on a second device.
+2026-12-30, swipes from the bottom edge like on an iPad (asked for by the operator): `EdgeSwipe`, fed by
+`TouchReader`. Windows opens Start after 2 to 3 percent of the height, whatever comes next, so over an app
+Start waits (`WaitForSwipe`) until the finger lifts: below 18 percent it is closed again (`CloseQuietly`)
+and the Dock shows; above, it is the home screen as before. A second short swipe goes home. Along the edge
+Windows does nothing, and `SpaceSlider` moves with the finger, also with the Mac gestures off. At home a
+swipe up shows the first page. On an upright screen all of this stays as it was, because the touch screen
+reports its own directions. Checked with simulated touch; the first try with a real finger failed: a
+Surface reports fingers in hundredths of a millimetre through a device that was taken for a program's,
+in pixels, so every touch counted as the bottom edge. Now the range of the device is used for all.
+2026-12-30, after a recording of the operator's finger: swipe and hold missed 4 of 7 real holds, because a
+finger creeps on while it rests. `HoldWatch` now allows 2.5 percent of the height in 200 ms; the recorded
+swipes are checks in `tests.cs`. A pull from the top edge opens the notifications (asked for by the
+operator), from the right corner the control panel. Touches did not reach the edge windows any more, so
+`TopPull` reads the touch screen; the windows still keep the touch from the app below.
 Validation: checks passed for p1, p3 and p4 (see their shards); finger use not tested
 Audit: self-audit by the author, 1 round, closed; findings repaired in place. No
 independent auditor was used.

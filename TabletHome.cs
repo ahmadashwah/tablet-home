@@ -956,7 +956,7 @@ namespace TabletHome
     // of the height of the touch screen, times are in milliseconds.
     class HoldWatch
     {
-        const double Far = 0.08, Near = 0.012; const int Wait = 450;
+        const double Far = 0.08, Near = 0.025; const int Wait = 200; // a finger creeps on while it "rests"
         bool moved, done; double startX, startY, restX, restY; long restSince, seen;
         public bool Down { get; private set; }
         public long Since { get; private set; } // when the finger came down
@@ -978,11 +978,90 @@ namespace TabletHome
         public void Done() { done = true; }
     }
 
+    enum EdgeMove { None, Short, Far, Side }
+
+    // A finger that comes in over the bottom edge, like on an iPad: a short way up, far up, or along
+    // the edge. Distances are parts of the screen; "wide" is its width in heights.
+    class EdgeSwipe
+    {
+        const double Edge = 0.98, Start = 0.02, FarUp = 0.18;
+        bool touching, busy; double x0, y0, lastX;
+        readonly Queue<KeyValuePair<long, double>> trail = new Queue<KeyValuePair<long, double>>();
+
+        public EdgeMove Move { get; private set; }
+        public bool Busy { get { return busy; } }  // the finger is still on the screen
+        public event Action Began, WentFar, SideBegan;
+        public event Action<double> Slid;          // how far to the right since the last time
+        public event Action<double> SideEnded;     // speed to the right, in screen widths a second
+        public event Action<EdgeMove> Lifted;
+
+        public void Feed(int fingers, double x, double y, double wide, long now)
+        {
+            if (fingers == 0) { touching = false; if (busy) End(now, true); return; }
+            if (fingers > 1) { touching = true; if (busy) { if (Move != EdgeMove.Side) Move = EdgeMove.None; End(now, false); } return; } // some other gesture
+            if (!touching)
+            {
+                touching = true;
+                if (y < Edge) return;
+                busy = true; Move = EdgeMove.None; x0 = x; y0 = y;
+                Began();
+                return;
+            }
+            if (!busy) return;
+            double side = Math.Abs(x - x0) * wide, up = y0 - y;
+            if (Move == EdgeMove.None && Math.Max(side, up) >= Start)
+            {
+                if (side > up * 1.5) { Move = EdgeMove.Side; lastX = x; trail.Clear(); SideBegan(); }
+                else Move = EdgeMove.Short;
+            }
+            if (Move == EdgeMove.Short && up >= FarUp) { Move = EdgeMove.Far; WentFar(); }
+            if (Move != EdgeMove.Side) return;
+            trail.Enqueue(new KeyValuePair<long, double>(now, x));
+            while (now - trail.Peek().Key > 80) trail.Dequeue();
+            Slid(x - lastX); lastX = x;
+        }
+
+        void End(long now, bool lifted)
+        {
+            busy = false;
+            if (Move == EdgeMove.Side)
+            {
+                var first = trail.Peek(); double s = (now - first.Key) / 1000.0;
+                SideEnded(lifted && s > 0.005 ? (lastX - first.Value) / s : 0);
+            }
+            Lifted(Move);
+        }
+
+        // The swipe was used for something else.
+        public void Drop() { busy = false; Move = EdgeMove.None; }
+    }
+
+    // A finger that comes in over the top edge and goes down. Distances are parts of the screen.
+    class TopPull
+    {
+        bool touching, busy; double x0, y0;
+        public event Action<double> Pulled; // where it began, from 0 at the left to 1
+
+        public void Feed(int fingers, double x, double y, double wide)
+        {
+            if (fingers == 0) { touching = busy = false; return; }
+            if (fingers > 1) { touching = true; busy = false; return; }
+            if (!touching) { touching = true; busy = y <= 0.015; x0 = x; y0 = y; return; }
+            if (!busy || y - y0 < 0.05) return;
+            busy = false;
+            if ((y - y0) * 2 > Math.Abs(x - x0) * wide) Pulled(x0); // slanting is fine, along the edge is not
+        }
+    }
+
     // Follows the finger by reading the touch screen itself. During a swipe from the bottom edge
     // Windows keeps the touch to itself, so no window hears about it in the normal way.
     class TouchReader : ContactReader
     {
+        public readonly EdgeSwipe Edge = new EdgeSwipe();
+        public readonly TopPull Top = new TopPull();
+        public event Action<Point> Touched; // a finger came down here, in pixels
         readonly HoldWatch watch = new HoldWatch();
+        bool down, readable, turned;
         readonly DispatcherTimer timer = new DispatcherTimer(DispatcherPriority.Input) { Interval = TimeSpan.FromMilliseconds(40) };
 
         // "held" gets the moment the finger came down, and answers whether the hold was used.
@@ -998,15 +1077,44 @@ namespace TabletHome
         public void Set(bool on, IntPtr target)
         {
             Listen(on, target);
-            if (!on) { watch.Feed(0, 0, 0, Now); timer.Stop(); }
+            if (!on) { watch.Feed(0, 0, 0, Now); timer.Stop(); down = false; Edge.Feed(0, 0, 0, 1, Now); Top.Feed(0, 0, 0, 1); }
+        }
+
+        // Only a finger from the bottom edge that is not moving along it. On an upright screen that is not known.
+        public bool MayHold { get { return !readable || (Edge.Busy && Edge.Move != EdgeMove.Side); } }
+
+        // Where on the screen, from 0 to 1. Each device has a range of its own, a Surface hundredths of a millimetre.
+        public static Point Part(Point p, double wide, double high, bool turned)
+        {
+            double x = p.X / wide, y = p.Y / high;
+            return turned ? new Point(1 - x, 1 - y) : new Point(x, y);
+        }
+
+        // The touch screen does not turn with the picture. Upside down is easy; for an upright screen
+        // the edges are left to Windows.
+        void Follow(Device d, List<Point> p)
+        {
+            var s = WF.Screen.PrimaryScreen.Bounds;
+            bool first = !down; down = p.Count > 0;
+            if (first && down)
+            {
+                var o = WF.SystemInformation.ScreenOrientation;
+                turned = o == WF.ScreenOrientation.Angle180; readable = turned || o == WF.ScreenOrientation.Angle0;
+            }
+            if (!down) { Edge.Feed(0, 0, 0, 1, Now); Top.Feed(0, 0, 0, 1); return; }
+            if (!readable) return;
+            Point at = Part(p[0], d.Wide, d.High, turned);
+            if (first) Touched(new Point(s.Left + at.X * s.Width, s.Top + at.Y * s.Height));
+            Edge.Feed(p.Count, at.X, at.Y, (double)s.Width / s.Height, Now);
+            Top.Feed(p.Count, at.X, at.Y, (double)s.Width / s.Height);
         }
 
         protected override void Report(Device d, int announced, List<Point?> slots)
         {
-            // Touches made by programs, such as a remote desktop, come in pixels whatever the range says.
-            double high = d.Made ? Native.GetSystemMetrics(1) : d.High;
-            var down = slots.Where(p => p != null).Select(p => p.Value).ToList();
-            watch.Feed(down.Count, down.Count == 0 ? 0 : down[0].X / high, down.Count == 0 ? 0 : down[0].Y / high, Now);
+            double high = d.High;
+            var at = slots.Where(p => p != null).Select(p => p.Value).ToList();
+            watch.Feed(at.Count, at.Count == 0 ? 0 : at[0].X / high, at.Count == 0 ? 0 : at[0].Y / high, Now);
+            Follow(d, at);
             if (watch.Down && !timer.IsEnabled) timer.Start();
         }
     }
@@ -2012,22 +2120,35 @@ namespace TabletHome
             if (pressed) rebuildLater = true; else FillDock();
             var s = ctl.Taskbar;
             weather.Text = s.Widgets == "" ? "" : "\u00B7  " + s.Widgets;
-            trayButton.Visibility = s.Icons.Count > 0 || s.Hidden != null ? Visibility.Visible : Visibility.Collapsed;
+            trayButton.Visibility = s.AllIcons.Count > 0 || s.Hidden != null ? Visibility.Visible : Visibility.Collapsed;
             trayDot.Visibility = s.Icons.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         }
 
-        // The icons in the taskbar's corner. Those Windows keeps in view are listed by name.
+        // All icons in the taskbar's corner by name, also those Windows hides, in a list below the button.
         void ShowTrayIcons()
         {
             var s = ctl.Taskbar;
-            if (s.Icons.Count == 0) { if (s.Hidden != null) ShowHiddenIcons(); return; }
+            if (s.AllIcons.Count == 0) { if (s.Hidden != null) ShowHiddenIcons(); return; }
             LeaveFolder();
             overlay.Children.Clear();
             var panel = new StackPanel { Width = 420 };
-            panel.Children.Add(new TextBlock { Text = "Taskbar icons", FontSize = 20, FontWeight = FontWeights.SemiBold, Margin = new Thickness(20, 18, 20, 12) });
-            foreach (var i in s.Icons.Take(6)) { var e = i.Value; panel.Children.Add(MenuRow(i.Key == "" ? "Icon" : i.Key, delegate { ctl.PressTaskbar(e); })); }
-            if (s.Hidden != null) panel.Children.Add(MenuRow("Hidden icons", ShowHiddenIcons));
-            ShowPanel(panel);
+            foreach (var i in s.AllIcons) { var e = i.Value; panel.Children.Add(MenuRow(i.Key == "" ? "Icon" : i.Key, delegate { ctl.PressTaskbar(e); })); }
+            if (s.Hidden != null && s.HiddenIcons.Count == 0) panel.Children.Add(MenuRow("Hidden icons", ShowHiddenIcons)); // Windows has not made its panel yet
+            ((Border)panel.Children[0]).BorderThickness = new Thickness(0);
+            DropBelow(trayButton, panel);
+        }
+
+        // Rolls a list down from below a button. A tap beside it closes it, like every panel.
+        void DropBelow(FrameworkElement button, StackPanel panel)
+        {
+            Point p = button.TranslatePoint(new Point(button.ActualWidth / 2, button.ActualHeight + 8), root);
+            var scroll = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, PanningMode = PanningMode.VerticalOnly, MaxHeight = Math.Max(120, root.ActualHeight - p.Y - 24) };
+            var move = new TranslateTransform();
+            var box = new Border { Child = scroll, CornerRadius = new CornerRadius(22), Background = new SolidColorBrush(Color.FromRgb(44, 46, 54)), Padding = new Thickness(0, 6, 0, 6), RenderTransform = move };
+            var hole = new Grid { ClipToBounds = true, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(IconDrop.LeftBelow((int)p.X, (int)panel.Width, 0, (int)root.ActualWidth), p.Y, 0, 0) };
+            hole.Children.Add(box); overlay.Children.Add(hole);
+            overlay.Visibility = Visibility.Visible; overlay.UpdateLayout();
+            move.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(-box.ActualHeight, 0, TimeSpan.FromMilliseconds(240)) { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
 
         void ShowHiddenIcons() { ctl.ShowHiddenIcons(trayButton.PointToScreen(new Point(trayButton.ActualWidth / 2, trayButton.ActualHeight + 8))); }
@@ -2040,6 +2161,8 @@ namespace TabletHome
             t.BeginAnimation(Canvas.LeftProperty, new DoubleAnimation(x, TimeSpan.FromMilliseconds(180)));
             t.BeginAnimation(Canvas.TopProperty, new DoubleAnimation(y, TimeSpan.FromMilliseconds(180)));
         }
+
+        public void FirstPage() { if (pressed || editing || switcher.IsOpen || page == 0) return; page = 0; GoToPage(true); }
 
         // Two fingers on the trackpad pull the page along, one page for each swipe.
         long padScrolled; bool pulling; double pulled;
@@ -2338,6 +2461,7 @@ namespace TabletHome
         }
 
         public void Close() { Open = false; waiting = false; since = 0; }
+        public void Show() { Open = true; left = 0; } // asked for by a finger
     }
 
     // The Dock over an app, like on a Mac: kept apps and open ones. It does not take the focus.
@@ -2382,6 +2506,21 @@ namespace TabletHome
         public void Set(bool on) { if (on) watch.Start(); else { watch.Stop(); edge.Close(); menu.IsOpen = false; Hide(); } }
         public void Refresh() { if (edge.Open && !menu.IsOpen) Fill(); } // the menu hangs on an icon
 
+        // A finger does not rest on the Dock like a pointer, so then it stays until a touch or click elsewhere.
+        bool byTouch; long shown;
+        public bool IsUp { get { return edge.Open; } }
+        public void ShowForTouch() { byTouch = true; shown = ContactReader.Now; Native.WasPressed(1); Native.WasPressed(2); if (edge.Open) return; edge.Show(); Rise(); }
+        public void Touched(Point at)
+        {
+            if (!edge.Open) return;
+            var p = new Native.POINT { x = (int)at.X, y = (int)at.Y };
+            if (Over(panel, p) || (menu.IsOpen && Over((FrameworkElement)menu.Child, p)) || AtEdge(p)) return;
+            edge.Close(); Sink();
+        }
+        public void Leave() { if (!edge.Open) return; edge.Close(); Sink(); }
+        // Where another swipe may begin, which goes on to the home screen.
+        static bool AtEdge(Native.POINT p) { var s = WF.Screen.PrimaryScreen.Bounds; return p.y >= s.Top + s.Height * 0.97; }
+
         void Look()
         {
             Native.POINT p; bool mouse = Native.PointerShown(out p); // a finger hides the pointer
@@ -2391,7 +2530,14 @@ namespace TabletHome
             {
                 Native.RECT r; Native.GetWindowRect(new WindowInteropHelper(this).Handle, out r);
                 onDock = mouse && p.x >= r.left && p.x < r.right && p.y >= r.top;
-                if (!ctl.DockMayShow) edge.Close();
+                // After a swipe Windows needs a moment to close Start and go back to the app.
+                if (!ctl.DockMayShow && !(byTouch && ContactReader.Now - shown < 1500)) edge.Close();
+                if (byTouch)
+                {
+                    onDock = true;
+                    bool clicked = Native.WasPressed(1) | Native.WasPressed(2);
+                    if (clicked && mouse && !menu.IsOpen && !Over(panel, p) && !AtEdge(p)) edge.Close();
+                }
                 // The menu keeps the Dock up until something is chosen or clicked elsewhere. It has no focus, so Esc is looked for as well.
                 if (menu.IsOpen)
                 {
@@ -2402,7 +2548,7 @@ namespace TabletHome
             }
             bool atEdge = mouse && p.y >= s.Bottom - 2 && p.x >= s.Left && p.x < s.Right && (was || (!Native.IsDown(1) && ctl.DockMayShow));
             bool now = edge.Feed(atEdge, onDock, ContactReader.Now);
-            if (now && !was) Rise(); else if (!now && was) Sink();
+            if (now && !was) { byTouch = false; Rise(); } else if (!now && was) Sink();
         }
 
         static bool Over(FrameworkElement f, Native.POINT p)
@@ -2501,20 +2647,24 @@ namespace TabletHome
     // Windows control panel. A plain tap goes to whatever is underneath, such as a Close button.
     // Fingers land well below the edge, so the strip is taller than it looks necessary. In apps
     // it therefore steps aside for a real mouse, which needs the window buttons and tabs there.
+    // A second one, along the rest of the top edge, opens the notifications. It is only as high as a
+    // swipe from the edge needs, because the tabs and title bars of apps are there.
     class CornerStrip : Window
     {
+        public const double Corner = 240; const double Low = 10;
+        readonly bool rest;
         readonly Controller ctl;
         readonly DispatcherTimer back = new DispatcherTimer(), aside = new DispatcherTimer();
         bool down, overHome; Point start; TouchDevice finger;
         Native.POINT mouseAt; DateTime mouseMoved;
 
-        public CornerStrip(Controller c)
+        public CornerStrip(Controller c, bool restOfEdge)
         {
-            ctl = c;
-            Title = "Control panel corner";
+            ctl = c; rest = restOfEdge;
+            Title = rest ? "Notifications edge" : "Control panel corner";
             WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; AllowsTransparency = true;
             Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)); // fully clear windows get no touches
-            ShowInTaskbar = false; ShowActivated = false; Topmost = true; Width = 240; Height = 32;
+            ShowInTaskbar = false; ShowActivated = false; Topmost = true; Width = Corner; Height = rest ? Low : 32;
             Stylus.SetIsPressAndHoldEnabled(this, false);
             Stylus.SetIsFlicksEnabled(this, false);
             Stylus.SetIsTapFeedbackEnabled(this, false);
@@ -2574,7 +2724,7 @@ namespace TabletHome
         {
             if (!down || !IsPull(p.X - start.X, p.Y - start.Y)) return;
             down = false;
-            ctl.OpenControlPanel();
+            ctl.PullDown(rest);
         }
 
         void End(Point p)
@@ -2598,9 +2748,10 @@ namespace TabletHome
             if (down || back.IsEnabled) return;
             if (home) aside.Stop(); else if (aside.IsEnabled) return;
             overHome = home;
-            double h = home ? 40 : 32;
+            double h = rest ? Low : home ? 40 : 32, wide = Native.ScreenFor(this).Width;
             if (Height != h) Height = h;
-            Left = Native.ScreenFor(this).Width - Width; Top = 0;
+            if (rest) Width = Math.Max(1, wide - Corner + 30); // over the corner a little, because each can have a scale of its own
+            Left = rest ? 0 : wide - Width; Top = 0;
             if (show && !IsVisible) Show(); else if (!show && IsVisible) Hide();
         }
     }
@@ -2612,9 +2763,13 @@ namespace TabletHome
         public readonly List<KeyValuePair<string, string>> Open = new List<KeyValuePair<string, string>>(); // id and name
         public string Widgets = "";                                                              // weather or an alert
         public readonly List<KeyValuePair<string, System.Windows.Automation.AutomationElement>> Icons = new List<KeyValuePair<string, System.Windows.Automation.AutomationElement>>();
+        public readonly List<KeyValuePair<string, System.Windows.Automation.AutomationElement>> HiddenIcons = new List<KeyValuePair<string, System.Windows.Automation.AutomationElement>>();
         public System.Windows.Automation.AutomationElement Hidden;                               // opens the hidden icons
 
-        public string Signature { get { return string.Join("\n", Ids) + "\t" + string.Join("\n", Open.Select(o => o.Key + "=" + o.Value)) + "\t" + Widgets + "\t" + string.Join("\n", Icons.Select(i => i.Key)) + "\t" + (Hidden != null); } }
+        // Those Windows keeps in view, then the hidden ones.
+        public List<KeyValuePair<string, System.Windows.Automation.AutomationElement>> AllIcons { get { return Icons.Concat(HiddenIcons).ToList(); } }
+
+        public string Signature { get { return string.Join("\n", Ids) + "\t" + string.Join("\n", Open.Select(o => o.Key + "=" + o.Value)) + "\t" + Widgets + "\t" + string.Join("\n", Icons.Select(i => i.Key)) + "\t" + string.Join("\n", HiddenIcons.Select(i => i.Key)) + "\t" + (Hidden != null); } }
 
         // Buttons are called "Paint - 2 running windows" or, when nothing is open, "Paint pinned".
         public void AddApp(string automationId, string name)
@@ -2652,9 +2807,23 @@ namespace TabletHome
         // one is invisible and has to be asked directly.
         static IntPtr BarWindow()
         {
-            IntPtr bar = Native.FindWindow("Shell_TrayWnd", null);
-            IntPtr inner = bar == IntPtr.Zero ? bar : Native.FindWindowEx(bar, IntPtr.Zero, "Windows.UI.Composition.DesktopWindowContentBridge", null);
+            IntPtr bar = Native.FindWindow("Shell_TrayWnd", null), inner = Inside(bar);
             return inner == IntPtr.Zero ? bar : inner;
+        }
+        static IntPtr Inside(IntPtr h) { return h == IntPtr.Zero ? h : Native.FindWindowEx(h, IntPtr.Zero, "Windows.UI.Composition.DesktopWindowContentBridge", null); }
+
+        // Windows keeps the hidden icons in a panel that can be read, and pressed, while it is closed.
+        static void ReadHidden(TaskbarState s)
+        {
+            IntPtr panel = Inside(Native.FindWindow(IconDrop.ClassName, null));
+            if (panel == IntPtr.Zero) return; // not made yet
+            try
+            {
+                foreach (System.Windows.Automation.AutomationElement e in Buttons(System.Windows.Automation.AutomationElement.FromHandle(panel)))
+                    if (e.Cached.AutomationId == "NotifyItemIcon") s.HiddenIcons.Add(new KeyValuePair<string, System.Windows.Automation.AutomationElement>(TaskbarState.OneLine(e.Cached.Name), e));
+            }
+            catch (System.Windows.Automation.ElementNotAvailableException) { } // closed just now
+            catch (COMException) { }
         }
 
         static System.Windows.Automation.AutomationElement Bar()
@@ -2680,19 +2849,22 @@ namespace TabletHome
             }
         }
 
+        static System.Windows.Automation.AutomationElementCollection Buttons(System.Windows.Automation.AutomationElement of)
+        {
+            var want = new System.Windows.Automation.CacheRequest();
+            want.Add(System.Windows.Automation.AutomationElement.NameProperty);
+            want.Add(System.Windows.Automation.AutomationElement.AutomationIdProperty);
+            using (want.Activate())
+                return of.FindAll(System.Windows.Automation.TreeScope.Descendants, new System.Windows.Automation.PropertyCondition(
+                    System.Windows.Automation.AutomationElement.ControlTypeProperty, System.Windows.Automation.ControlType.Button));
+        }
+
         static TaskbarState Read()
         {
             var bar = Bar();
             if (bar == null) return null;
-            var want = new System.Windows.Automation.CacheRequest();
-            want.Add(System.Windows.Automation.AutomationElement.NameProperty);
-            want.Add(System.Windows.Automation.AutomationElement.AutomationIdProperty);
-            System.Windows.Automation.AutomationElementCollection all;
-            using (want.Activate())
-                all = bar.FindAll(System.Windows.Automation.TreeScope.Descendants, new System.Windows.Automation.PropertyCondition(
-                    System.Windows.Automation.AutomationElement.ControlTypeProperty, System.Windows.Automation.ControlType.Button));
             var s = new TaskbarState();
-            foreach (System.Windows.Automation.AutomationElement e in all)
+            foreach (System.Windows.Automation.AutomationElement e in Buttons(bar))
             {
                 string id = e.Cached.AutomationId ?? "", name = e.Cached.Name ?? "";
                 s.AddApp(id, name);
@@ -2700,7 +2872,9 @@ namespace TabletHome
                 else if (id == "NotifyItemIcon") s.Icons.Add(new KeyValuePair<string, System.Windows.Automation.AutomationElement>(TaskbarState.OneLine(name), e));
                 else if (id == "SystemTrayIcon" && name.StartsWith("Show Hidden")) s.Hidden = e;
             }
-            return s.Ids.Count == 0 && s.Hidden == null && s.Widgets == "" ? null : s; // still starting
+            if (s.Ids.Count == 0 && s.Hidden == null && s.Widgets == "") return null; // still starting
+            ReadHidden(s);
+            return s;
         }
 
         // Presses one of the taskbar's own buttons, which works while the taskbar is hidden.
@@ -3010,7 +3184,7 @@ namespace TabletHome
         public bool Exiting;
         readonly HomeWindow home;
         readonly FloatButton button;
-        readonly CornerStrip corner;
+        readonly CornerStrip corner, topEdge;
         readonly SlideDock slideDock;
         readonly AppWatch appWatch = new AppWatch();
         readonly WinKeyWatcher winKey;
@@ -3047,12 +3221,12 @@ namespace TabletHome
             scale = new DisplayScale(System.IO.Path.Combine(dir, "restore-display-scale.flag"));
             home = new HomeWindow(this);
             button = new FloatButton(this);
-            corner = new CornerStrip(this);
+            corner = new CornerStrip(this, false); topEdge = new CornerStrip(this, true);
             slideDock = new SlideDock(this);
             slider = new SpaceSlider(Arrive);
             // Before any events come in: one that arrives while a window is being created would try to
             // create it again, which ends the program.
-            foreach (var win in new Window[] { home, button, corner, slider, slideDock }) new WindowInteropHelper(win).EnsureHandle();
+            foreach (var win in new Window[] { home, button, corner, topEdge, slider, slideDock }) new WindowInteropHelper(win).EnsureHandle();
             taskbarHider = new TaskbarHider(System.IO.Path.Combine(dir, Program.TaskbarMarker));
             taskbarReader = new TaskbarReader(delegate(TaskbarState s) { Taskbar = s; home.TaskbarChanged(); slideDock.Refresh(); });
             winKey = new WinKeyWatcher(delegate { if (active) HomeOrBack(); });
@@ -3068,6 +3242,19 @@ namespace TabletHome
             messages = new HwndSource(p);
             messages.AddHook(OnMessage);
             touch = new TouchReader(HeldFromEdge);
+            touch.Top.Pulled += delegate(double x) { if (active) PullDown(x < 1 - CornerStrip.Corner / Native.ScreenFor(home).Width); };
+            touch.Touched += slideDock.Touched;
+            touch.Edge.Began += delegate
+            {
+                dockWasUp = slideDock.IsUp;
+                if (quiet != null) return; // Start is still closing after the last swipe, over the same app
+                swipeFrom = takeOver != null ? home.Handle : Native.GetForegroundWindow(); waitingStart = IntPtr.Zero;
+            };
+            touch.Edge.WentFar += delegate { if (waitingStart != IntPtr.Zero) TakeOver(waitingStart); else if (dockWasUp && Set.WinKey) GoHome(); };
+            touch.Edge.SideBegan += delegate { sliding = swipeFrom != home.Handle && active && BeginSlide(false); };
+            touch.Edge.Slid += delegate(double dx) { if (sliding) slider.Move(dx / 2.4); }; // the slider goes 2.4 times as far as fingers on the trackpad
+            touch.Edge.SideEnded += delegate(double speed) { if (sliding) slider.Release(speed); };
+            touch.Edge.Lifted += SwipeEnded;
             pagePad.Swipe.Began += delegate { if (active && Native.GetForegroundWindow() == home.Handle) home.PullBegin(); };
             pagePad.Swipe.Slid += home.Pull;
             pagePad.Swipe.Released += home.PullEnd;
@@ -3092,6 +3279,7 @@ namespace TabletHome
             home.DpiChanged += delegate { home.Dispatcher.BeginInvoke(new Action(FitWindows)); };
             button.DpiChanged += delegate { home.Dispatcher.BeginInvoke(new Action(FitWindows)); };
             corner.DpiChanged += delegate { home.Dispatcher.BeginInvoke(new Action(FitWindows)); };
+            topEdge.DpiChanged += delegate { home.Dispatcher.BeginInvoke(new Action(FitWindows)); };
             home.Prepare();
             Apply();
             if (!active) { scale.Request(false); taskbarHider.Request(false); startHider.Request(false); padSetting.Request(false); } // left over from a crash
@@ -3102,7 +3290,7 @@ namespace TabletHome
             if (!active) return;
             if (home.IsVisible) home.FitToScreen();
             button.Place(); UpdateButton();
-            slider.Ready(home.Picture, Set.MacPad);
+            slider.Ready(home.Picture, true);
         }
 
         void UsePad()
@@ -3113,7 +3301,7 @@ namespace TabletHome
             pagePad.Set(active, messages.Handle); // after "pad": both listen to the same trackpad, and off is off for both
             PadOwner.Claim(PadOwner.TabletHome, on);
             padSetting.Request(on);
-            slider.Ready(home.Picture, on);
+            slider.Ready(home.Picture, active); // fingers on the screen use it as well
         }
 
         readonly List<IntPtr> row = new List<IntPtr>(); // the home screen, then the apps in the order they were opened
@@ -3133,6 +3321,12 @@ namespace TabletHome
                 return;
             }
             if (atHome && home.SwitcherOpen) return;
+            BeginSlide(atHome);
+        }
+
+        bool BeginSlide(bool atHome)
+        {
+            IntPtr front = Native.GetForegroundWindow();
             if (!slider.IsOpen)
             {
                 var open = OpenWindows().Where(h => !Native.IsIconic(h)).ToList();
@@ -3141,9 +3335,10 @@ namespace TabletHome
             }
             var all = new List<IntPtr> { home.Handle }; all.AddRange(row);
             int now = atHome ? 0 : all.IndexOf(front);
-            if (now < 0 && !slider.IsOpen) return; // a menu or panel of Windows
+            if (now < 0 && !slider.IsOpen) return false; // a menu or panel of Windows
             if (!home.IsVisible) home.ShowBehind();
             slider.Begin(all, now, WF.Screen.PrimaryScreen.Bounds);
+            return true;
         }
 
         // The slide came to rest on this window.
@@ -3219,7 +3414,7 @@ namespace TabletHome
             }
             else
             {
-                home.Hide(); button.Hide(); corner.Hide(); panelToTop.Stop(); iconDrop.Stop();
+                home.Hide(); button.Hide(); corner.Hide(); topEdge.Hide(); panelToTop.Stop(); iconDrop.Stop();
                 max.Leave();
                 scale.Request(false);
                 taskbarHider.Request(false); startHider.Request(false);
@@ -3240,7 +3435,7 @@ namespace TabletHome
             if (ev == 3) NoteApp(hwnd);
             if (Set.WinKey && ev != 0x8002 && IsStartMenu(hwnd))
             {
-                if (hwnd != shownStart && !winKey.StartWanted) { TakeOver(hwnd); return; }
+                if (hwnd != shownStart && !winKey.StartWanted) { if (!WaitForSwipe(hwnd)) TakeOver(hwnd); return; }
                 shownStart = hwnd; startHider.Request(false);
             }
             if (ev == 3) UpdateButton();
@@ -3265,7 +3460,7 @@ namespace TabletHome
             bool overHome = home.IsVisible && front == home.Handle;
             bool show = active && !overHome;
             if (takeOver == null && Maximizer.IsAppWindow(front)) home.MovedOn();
-            corner.Update(active, overHome);
+            corner.Update(active, overHome); topEdge.Update(active, overHome);
             if (panelOverHome)
             {
                 if (!home.IsVisible || Maximizer.IsAppWindow(front)) panelOverHome = false; // moved on to an app
@@ -3595,7 +3790,7 @@ namespace TabletHome
 
         public void GoHome()
         {
-            taskbarReader.Soon(); NoteApp(Native.GetForegroundWindow()); home.Present(); UpdateButton();
+            slideDock.Leave(); taskbarReader.Soon(); NoteApp(Native.GetForegroundWindow()); home.Present(); UpdateButton();
         }
 
         // Store apps can still be hidden when they come forward, so this is also asked later on.
@@ -3624,6 +3819,7 @@ namespace TabletHome
         // screen in front until Start has closed.
         void TakeOver(IntPtr start)
         {
+            StopQuiet(); waitingStart = IntPtr.Zero;
             if (takeOver != null) return;
             tookOver = TouchReader.Now;
             GoHome();
@@ -3658,11 +3854,64 @@ namespace TabletHome
 
         public bool ClosingStart { get { return takeOver != null; } }
 
+        // Windows opens Start for every swipe up, long before the finger shows how far it goes. Over an
+        // app Start waits, out of sight, until that is clear.
+        IntPtr swipeFrom, waitingStart; bool sliding, dockWasUp;
+        bool WaitForSwipe(IntPtr start)
+        {
+            if (takeOver != null || !(touch.Edge.Busy || quiet != null) || touch.Edge.Move == EdgeMove.Far || !Maximizer.IsAppWindow(swipeFrom)) return false;
+            waitingStart = start; tookOver = TouchReader.Now;
+            return true;
+        }
+
+        void SwipeEnded(EdgeMove m)
+        {
+            if (!active) return;
+            if (m == EdgeMove.Short || m == EdgeMove.Far) slider.Land();
+            bool app = Maximizer.IsAppWindow(swipeFrom);
+            if (swipeFrom == home.Handle) { if (m == EdgeMove.Short || m == EdgeMove.Far) home.FirstPage(); }
+            else if (m == EdgeMove.Short && app && Set.WinKey)
+            {
+                if (dockWasUp) { if (waitingStart != IntPtr.Zero) TakeOver(waitingStart); else GoHome(); return; } // the second swipe goes on
+                slideDock.ShowForTouch(); CloseQuietly(true);
+            }
+            else if (m == EdgeMove.Side && waitingStart != IntPtr.Zero) CloseQuietly(!sliding);
+            else if (m == EdgeMove.None && waitingStart != IntPtr.Zero) TakeOver(waitingStart);
+        }
+
+        // Closes Start and leaves the app where it is. Start can come up to a moment after the swipe.
+        DispatcherTimer quiet;
+        void CloseQuietly(bool back)
+        {
+            StopQuiet();
+            int n = 0, escAt = 0;
+            quiet = new DispatcherTimer(DispatcherPriority.Send) { Interval = TimeSpan.FromMilliseconds(30) };
+            quiet.Tick += delegate
+            {
+                n++; tookOver = TouchReader.Now;
+                bool open = waitingStart != IntPtr.Zero && IsStartMenu(waitingStart);
+                IntPtr front = Native.GetForegroundWindow();
+                if (active && n < 100 && (open || (waitingStart == IntPtr.Zero && n < 25)))
+                {
+                    if (open && n >= escAt && Native.ClassOf(front) == "Windows.UI.Core.CoreWindow") { escAt = n + 8; Native.Press(0x1B); }
+                    return;
+                }
+                StopQuiet(); waitingStart = IntPtr.Zero;
+                if (!active) return;
+                if (back && front != swipeFrom && !Maximizer.IsAppWindow(front) && front != home.Handle && IsOpen(swipeFrom)) Native.BringForward(swipeFrom);
+                HideStart(); UpdateButton();
+            };
+            quiet.Start();
+        }
+        void StopQuiet() { if (quiet != null) { quiet.Stop(); quiet = null; } }
+
         // Start only opens during a touch when that touch is a swipe from the bottom edge. It does not
         // open again for a swipe that comes while it is still closing, so that one counts as well.
         bool HeldFromEdge(long since)
         {
-            if (!active || tookOver < since) return false;
+            if (!active || tookOver < since || !touch.MayHold) return false;
+            touch.Edge.Drop();
+            if (waitingStart != IntPtr.Zero) TakeOver(waitingStart);
             ShowSwitcher();
             return true;
         }
@@ -3708,6 +3957,15 @@ namespace TabletHome
         }
 
         // The shortcut would close the panel if it is open already.
+        // From the top edge: the control panel in the right corner, notifications elsewhere. The edge
+        // windows and the touch screen can both report the same pull, and a second one would close it.
+        long pulledDown;
+        public void PullDown(bool notifications)
+        {
+            if (ContactReader.Now - pulledDown < 700) return;
+            pulledDown = ContactReader.Now;
+            if (notifications) Shortcut(KeyNotifications); else OpenControlPanel();
+        }
         public void OpenControlPanel() { if (Native.ClassOf(Native.GetForegroundWindow()) != PanelToTop.ClassName) Shortcut(KeyQuickSettings); }
 
         // Windows' own panels, opened with their Win shortcuts. The matching links and shell
